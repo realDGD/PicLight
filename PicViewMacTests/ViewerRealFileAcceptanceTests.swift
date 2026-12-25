@@ -201,12 +201,13 @@ final class ViewerRealFileAcceptanceTests: XCTestCase {
         XCTAssertTrue(open(Self.investigationImage, in: viewer, timeout: 120))
         let bitmap = try XCTUnwrap(viewer.viewerState.currentImage)
 
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         let started = Date()
-        XCTAssertTrue(viewer.copyImageToPasteboard())
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
         let cost = Date().timeIntervalSince(started)
         XCTAssertLessThan(cost, 0.5, "copy must return without decoding (took \(cost) s)")
 
-        let pasteboard = NSPasteboard.general
         let url = try XCTUnwrap(pasteboard.string(forType: .fileURL))
         XCTAssertEqual(URL(string: url)?.standardizedFileURL.path,
                        Self.investigationImage.standardizedFileURL.path,

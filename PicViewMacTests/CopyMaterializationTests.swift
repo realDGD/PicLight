@@ -86,14 +86,16 @@ final class CopyMaterializationTests: XCTestCase {
     func testPasteboardRoundTripDistinguishesRegistrationFromMaterialization() throws {
         let image = makeBitmap(width: 3840, height: 2160)
 
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
         let registerStarted = Date()
         XCTAssertTrue(ImagePasteboardWriter.write(fileURL: URL(fileURLWithPath: "/tmp/h.png"),
                                                   image: image,
-                                                  to: .general))
+                                                  to: pasteboard))
         let registerSeconds = Date().timeIntervalSince(registerStarted)
 
         let materializeStarted = Date()
-        let data = try XCTUnwrap(NSPasteboard.general.data(forType: .tiff))
+        let data = try XCTUnwrap(pasteboard.data(forType: .tiff))
         let materializeSeconds = Date().timeIntervalSince(materializeStarted)
 
         print("METRIC H pasteboard round trip: registration=\(String(format: "%.4f", registerSeconds))s "

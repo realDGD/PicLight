@@ -58,6 +58,11 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     private let probe: DimensionProbing
     private(set) var thumbnailRequestCount = 0
     private let watcher = FolderWatcher()
+    private let fileWatcher = FolderWatcher()
+    private var watchedFile: ViewerSource?
+    private var appliedSortKey: ImageSortKey?
+    private var appliedSortDirection: SortDirection?
+    private var sortTask: Task<Void, Never>?
     var folderAccessStore: FolderAccessStore = .shared
     var folderScanner: any FolderDirectoryScanning = FolderScanner()
     private let folderAccessBanner = FolderAccessBannerView()
@@ -101,20 +106,20 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     private var isInfoCardVisible = false
     private var infoCardSuppressed = false
     private var pendingDirection: NavigationDirection = .unknown
-    private var onDemandFrameTask: Task<Void, Never>?
+    private var pendingPageIndex: Int?
+    private var navigatorPreviewTask: Task<Void, Never>?
     /// Level of the bitmap currently published, so a resize can tell whether the
     /// canvas has outgrown it. Reset with the image.
     private var displayedLevel: DecodeLevel = .native
     private var resizeUpgradeWorkItem: DispatchWorkItem?
-    /// True from the moment a decode for the current item starts until it publishes or
-    /// fails. The empty state uses it to say "decoding" instead of blaming the folder.
-    private var isDecodingCurrentItem = false
+    private var loadState: ViewerLoadState = .empty
+    private var gallerySelection: ViewerSource?
 
     /// Whether this viewer has a picture to show: on screen, or on its way. An empty viewer is a
     /// placeholder — the window the app opens with — and that is what decides where a newly opened file
     /// goes.
     var isShowingPicture: Bool {
-        viewerState.currentImage != nil || isDecodingCurrentItem
+        viewerState.currentImage != nil || loadState.isLoading
     }
 
     public private(set) var settings = AppSettings.shared
@@ -371,6 +376,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
 
     public override func viewDidLoad() {
         super.viewDidLoad()
+        session.onLocalSortChanged = { [weak self] in self?.reloadWithCurrentSort() }
         session.onItemsChanged = { [weak self] in
             guard let self else { return }
             // Before the drawer is rebuilt: a thumbnail of a file that is gone, or of bytes the file
@@ -383,8 +389,8 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             // that happens to share its index. A hidden gallery is not rebuilt: it reads the session
             // when it is next entered, and rebuilding a view nobody can see is work whose only
             // effect would be to steal a scroll position.
-            if self.viewerMode == .folderBrowser {
-                self.folderBrowser?.reload(.passive)
+            if self.folderRequestsEnabled && self.viewerMode == .folderBrowser {
+                self.folderBrowser?.reload(self.session.lastChangeReason == .sort ? .userReorder : .passive)
             }
             // The file on screen may have been replaced at its path while the list was rescanned.
             self.showCurrentItemIfNeeded(revealSelection: false)
@@ -403,11 +409,12 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
                                                name: FolderAccessStore.didChangeNotification, object: folderAccessStore)
         NotificationCenter.default.addObserver(self, selector: #selector(clearLocalThumbnailCache),
                                                name: ThumbnailCacheService.didClearNotification, object: ThumbnailCacheService.shared)
-        NotificationCenter.default.addObserver(
-            forName: AppSettings.didChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.applySettings() }
-        }
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged(_:)),
+                                               name: AppSettings.didChangeNotification, object: nil)
+    }
+
+    @objc private func settingsChanged(_ notification: Notification) {
+        if folderRequestsEnabled { applySettings() }
     }
 
     public override func viewDidAppear() {
@@ -433,6 +440,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     public func enterFolderBrowser() {
         guard viewerMode != .folderBrowser, let browser = makeFolderBrowser() else { return }
         viewerMode = .folderBrowser
+        gallerySelection = session.currentItem.map { ViewerSource($0.url) }
         // The browser is a working mode with its own top bar: the window merges that bar into the
         // titlebar strip — one row, the browser's toolbar with the traffic lights and the drawer
         // button in it — and the bar never auto-hides while the browser is up. The toolbar keeps
@@ -491,6 +499,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     public func leaveFolderBrowser() {
         guard viewerMode == .folderBrowser else { return }
         viewerMode = .image
+        gallerySelection = nil
         isFolderBrowserPinningTitlebar = false
         (view.window as? ViewerWindow)?.isTopBarMergedWithContent = false
         folderBrowser?.view.setToolbarLeadingInset(0)
@@ -532,6 +541,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     /// Hides or shows every view that belongs to image mode. One list, so a view added to image
     /// mode later cannot be forgotten here and float over the gallery.
     private func setImageModeViewsHidden(_ hidden: Bool) {
+        if hidden { endMinimapInteraction() }
         for chrome in [canvas as NSView, emptyState, errorLabel, drawer, minimap,
                        toolDock, infoCard, floatingNavigation] {
             chrome.isHidden = hidden
@@ -555,27 +565,9 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     /// In-flight gallery thumbnails, so leaving the browser cancels work nobody is waiting for.
     private var galleryThumbnailTasks: [String: Task<Void, Never>] = [:]
     private var galleryThumbnailRequestIDs: [String: UUID] = [:]
-    /// The item whose bitmap is on screen. Used to decide whether returning from the folder browser
-    /// needs a decode at all — comparing against the *descriptor* asked the wrong question, because
-    /// a descriptor's source URL is not always set.
     /// Set when the user moves the viewport, cleared by each load and each publish. See
     /// `refreshCanvas()`: it is what keeps a pinch made during a slow decode from being undone.
     private var userMovedViewportWhileLoading = false
-    private var displayedItemURL: URL?
-    /// The `SourceFileIdentity.versionToken` of the file that bitmap was decoded from.
-    ///
-    /// `FileIdentity` answers "which path", and its `==` compares paths only, so it cannot see an
-    /// editor saving over `photo.png`. The token can: it carries size, both timestamps, the inode
-    /// and the volume, and it is the same value the tile and thumbnail caches already key on.
-    private var displayedItemVersion: String?
-    /// The item and version a decode has been started for but not delivered yet.
-    ///
-    /// One publication reaches this view through two callbacks — the list changed and the selection
-    /// changed — and both have to ask "is the right picture on screen?". Without this record the
-    /// second answer was another decode of the same file: measured as two full decodes for one open,
-    /// which is also two 48,000-pixel streams for an oversized image.
-    private var requestedItem: (url: URL, version: String)?
-
     /// Shows the session's current item, decoding again only when the file on screen is not it.
     ///
     /// Both directions matter. A republish that only added metadata (the dimension probe) or a
@@ -587,24 +579,27 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     ///   driven by the session's change reason, so a rescan that shifts an index does not move the
     ///   drawer under the pointer.
     private func showCurrentItemIfNeeded(revealSelection: Bool = false) {
+        guard folderRequestsEnabled else { return }
         guard let item = session.currentItem else {
+            watchSelectedFile(nil)
             // Nothing is current: whatever is on screen belongs to a list that is gone, and the
             // empty state has to be rendered for *this* situation — a fresh launch and a folder
             // with no images read differently, and only the load path knows which one this is.
             loadCurrentImage()
             return
         }
-        let version = SourceFileIdentity.read(at: item.url).versionToken
-        if item.url == displayedItemURL, version == displayedItemVersion {
-            // The same file is still on screen: the position moved, the picture did not. The chrome
-            // that reads the index still follows it.
+        let source = ViewerSource(item.url)
+        watchSelectedFile(source)
+        if viewerMode == .folderBrowser {
+            gallerySelection = source
+            // The hidden canvas has already been cleared. There is no decoder to stop
+            // on subsequent selections or metadata updates.
+            if loadState == .empty { return }
+        }
+        if loadState.resolved == source || loadState == .loading(source) {
             drawer.setCurrentIndex(session.currentIndex)
             if revealSelection { drawer.scrollCurrentIntoView() }
             refreshTitlebarReadout()
-            return
-        }
-        if let requested = requestedItem, requested.url == item.url, requested.version == version {
-            // Already on its way: asking again would start a second decode of the same bytes.
             return
         }
         loadCurrentImage()
@@ -630,6 +625,9 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         for entry in menu.items {
             guard let raw = entry.representedObject as? String,
                   let command = ViewerCommand(rawValue: raw) else { continue }
+            if command == .moveToTrash || command == .copyImage {
+                entry.isEnabled = isCommandAvailable(command)
+            }
             entry.title = CanvasContextMenu.title(for: command, drawerOpen: isDrawerOpen,
                                                   infoVisible: isInfoCardVisible)
         }
@@ -648,12 +646,12 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     /// and a lazily-produced TIFF of the bitmap already on screen. See `ImagePasteboardWriter` for
     /// why both are placed rather than one being presented as the other.
     @discardableResult
-    func copyImageToPasteboard() -> Bool {
-        guard let item = session.currentItem else { return false }
+    func copyImageToPasteboard(to pasteboard: NSPasteboard = .general) -> Bool {
+        guard isCommandAvailable(.copyImage), let item = session.currentItem else { return false }
         let image = canvas.animationFrame == nil ? viewerState.currentImage : canvas.animationFrame?.bitmapForCopy()
         guard let image else { return false }
         copyCount += 1
-        return ImagePasteboardWriter.write(fileURL: item.url, image: image)
+        return ImagePasteboardWriter.write(fileURL: item.url, image: image, to: pasteboard)
     }
 
     /// How many times a copy was performed, for the acceptance runner.
@@ -672,6 +670,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         rootView.onPointerExited = { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSinceReferenceDate
+            self.chrome.setMinimapEngaged(self.minimap.isDraggingViewport, at: now)
             self.chrome.toolDock.setPointer(inZone: false, at: now)
             self.chrome.navigation.setPointer(previousSide: false, nextSide: false, at: now)
             self.chrome.navigation.pointerOnPrevious = false
@@ -696,7 +695,14 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         }
         // A zoom somebody asked for while a picture is still decoding must survive its arrival: the
         // fit the new picture requests is for a picture nobody has touched yet.
-        canvas.onUserViewportChange = { [weak self] in self?.userMovedViewportWhileLoading = true }
+        canvas.onUserViewportChange = { [weak self] in
+            guard let self else { return }
+            self.userMovedViewportWhileLoading = true
+            // Panning shares the navigator's idle timer without triggering a level upgrade.
+            if self.canvas.viewport.isZoomedIn {
+                self.chrome.zoomActivity(at: Date().timeIntervalSinceReferenceDate)
+            }
+        }
         canvas.onViewportChange = { [weak self] viewport in
             guard let self else { return }
             self.viewerState.viewport = viewport
@@ -709,7 +715,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             guard let self else { return }
             let now = Date().timeIntervalSinceReferenceDate
             self.chrome.zoomActivity(at: now)
-            self.chrome.setZoomedIn(self.canvas.viewport.isZoomedIn, at: Date().timeIntervalSinceReferenceDate)
+            self.chrome.setZoomedIn(self.canvas.viewport.isZoomedIn, at: now)
             self.refreshMinimap()
             self.scheduleNativeDetailUpdate()
             // Zooming in is the other way a bitmap becomes undersampled (§9.5), so the
@@ -759,8 +765,14 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             self.session.select(index: index)
         }
 
-        minimap.onCenterRequested = { [weak self] center in
+        minimap.onInteractionChanged = { [weak self] engaged in
             guard let self else { return }
+            self.chrome.setMinimapEngaged(engaged, at: Date().timeIntervalSinceReferenceDate)
+            if engaged && !self.chrome.minimapVisible { self.tickChrome() }
+        }
+        minimap.onCenterRequested = { [weak self] center in
+            guard let self, self.viewerMode == .image, self.chrome.minimapVisible else { return }
+            self.canvas.noteUserViewportChange()
             var viewport = self.canvas.viewport
             viewport.normalizedCenter = center
             viewport.clampCenter(imagePixels: self.canvas.imagePixelSize, viewPoints: self.canvas.bounds.size,
@@ -780,6 +792,11 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     public func applySettings() {
         let settings = AppSettings.shared
         self.settings = settings
+        if appliedSortKey != settings.sortKey || appliedSortDirection != settings.sortDirection {
+            appliedSortKey = settings.sortKey
+            appliedSortDirection = settings.sortDirection
+            if session.finderOrder == nil { reloadWithCurrentSort() }
+        }
         applyTitlebarMode()
         toolDock.applySurface(settings.dockSurface)
         canvas.wheelMode = settings.wheelMode
@@ -803,8 +820,10 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         if appliedExcludedExtensions != settings.excludedExtensions {
             appliedExcludedExtensions = settings.excludedExtensions
             if let directory = session.directory {
-                _ = beginFolderRequest(directory)
-                Task { [weak self] in await self?.rescanPreservingCurrent() }
+                let generation = beginFolderRequest(directory)
+                Task { [weak self] in
+                    await self?.readFolder(directory, generation: generation, selection: .preserve)
+                }
             }
         }
         canvas.backgroundColor = settings.appearance.canvasBackground
@@ -823,7 +842,11 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
 
     // MARK: - Folder session
 
-    public func open(url: URL) {
+    private var needsFinderOrder = false
+
+    public func open(url: URL, inheritFinderOrder: Bool = false) {
+        session.finderOrder = nil
+        needsFinderOrder = inheritFinderOrder
         folderRequestsEnabled = true
         // Scanning resolves symlinks, so the directory is canonicalized once here
         // to keep the opened file and the scanned items speaking the same path
@@ -834,6 +857,8 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         pendingDirectOpenURL = canonicalURL
         let generation = beginFolderRequest(directory)
         clearFolderReadFailure()
+        if session.currentItem?.url != canonicalURL { session.setItems([], reason: .navigation) }
+        if viewerMode == .folderBrowser { leaveFolderBrowser() }
         Task { [weak self] in
             await self?.readFolder(directory, generation: generation, selection: .file(canonicalURL))
         }
@@ -847,13 +872,36 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     private func beginFolderRequest(_ directory: URL) -> Int {
         folderRequestGeneration += 1
         session.setDirectory(directory)
+        let generation = folderRequestGeneration
         watcher.onChange = { [weak self] in
-            Task { @MainActor in await self?.rescanPreservingCurrent() }
+            Task { @MainActor in
+                guard let self, self.isCurrentFolderRequest(generation, directory: directory) else { return }
+                await self.rescanPreservingCurrent()
+            }
         }
+        watchSelectedFile(nil)
         // A watcher opens the directory too. Restore saved access and pass
         // preflight in readFolder before opening the descriptor.
         watcher.stop()
         return folderRequestGeneration
+    }
+
+    /// Directory events report membership changes, but a write through an existing
+    /// descriptor need not touch the directory. Observe just the selected file too.
+    private func watchSelectedFile(_ source: ViewerSource?) {
+        guard source != watchedFile else { return }
+        fileWatcher.stop()
+        watchedFile = nil
+        guard let source, source.version.exists, session.directory != nil else { return }
+        watchedFile = source
+        fileWatcher.onChange = watcher.onChange
+        fileWatcher.start(watching: source.url)
+    }
+
+    /// Recheck on activation in case an editor saved while the descriptor was unavailable.
+    func refreshSelectedFileIfNeeded() {
+        guard folderRequestsEnabled, let source = watchedFile, !source.isCurrent else { return }
+        fileWatcher.onChange?()
     }
 
     /// Whether the request that started at `generation` is still the session's folder.
@@ -867,12 +915,15 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     /// Dimension sorting needs a lazy dimension lookup; every other mode sorts
     /// the metadata already collected during the scan.
     private func sortedItems(_ items: [FolderItem]) async -> [FolderItem] {
-        let settings = AppSettings.shared
         var working = items
-        if settings.sortKey == .dimensions {
-            working = await FolderScanner.fillDimensions(working)
+        while true {
+            let key = session.sortKey, direction = session.sortDirection
+            if key == .dimensions { working = await FolderScanner.fillDimensions(working) }
+            let sorted = await ImageSort.sortedInBackground(working, by: key, direction: direction)
+            if Task.isCancelled || (key == session.sortKey && direction == session.sortDirection) {
+                return sorted
+            }
         }
-        return ImageSort.sort(working, by: settings.sortKey, direction: settings.sortDirection)
     }
 
     private func rescanPreservingCurrent() async {
@@ -889,6 +940,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             folderReadFailure = failure
             failedFolderRequest = (directory, pendingDirectOpenURL.map { .file($0) } ?? selection, generation)
             folderAccessBanner.show(failure)
+            refreshEmptyState()
             showFolderPermissionPromptIfNeeded(failure, generation: generation)
             return
         }
@@ -897,35 +949,62 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         defer { withExtendedLifetime(scope) {} }
         guard isCurrentFolderRequest(generation, directory: directory) else { return }
         watcher.start(watching: directory)
+        // Give small folders a chance to publish a complete list in one update.
+        // When enumeration is slow, display the requested file independently.
+        let preview = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard !Task.isCancelled, let self, self.isCurrentFolderRequest(generation, directory: directory),
+                  let file = self.pendingDirectOpenURL, SupportedImageTypes.isCandidate(file),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  self.session.currentItem?.url != file else { return }
+            self.session.setItems([FolderItem(url: file)], reason: .navigation)
+        }
+        defer { preview.cancel() }
         do {
             let items = try await folderScanner.scan(directory: directory,
                                                      excludingExtensions: settings.excludedExtensions,
                                                      includingURL: directlyOpenedFile)
+            guard isCurrentFolderRequest(generation, directory: directory) else { return }
+            if needsFinderOrder {
+                let order = await FinderOrder.read(directory)
+                guard isCurrentFolderRequest(generation, directory: directory) else { return }
+                if needsFinderOrder {
+                    session.finderOrder = order
+                    needsFinderOrder = false
+                }
+            }
             let sorted = await sortedItems(items)
             guard isCurrentFolderRequest(generation, directory: directory) else { return }
             folderAccessStore.noteReadableDirectory(directory)
             clearFolderReadFailure()
-            switch selection {
-            case .file(let url):
-                session.setItems(sorted, preferredIdentity: FileIdentity(url: url))
-                session.select(url: url)
-                pendingDirectOpenURL = nil
-            case .first:
-                session.setItems(sorted, reason: .navigation)
-                folderBrowser?.reload(.navigation)
-            case .preserve:
-                if let pendingFile = pendingDirectOpenURL {
-                    session.setItems(sorted, preferredIdentity: FileIdentity(url: pendingFile))
-                    session.select(url: pendingFile)
-                    pendingDirectOpenURL = nil
-                } else {
-                    switch settings.deleteFollowUp {
-                    case .smart:
-                        session.setItems(sorted, preferredIdentity: session.currentItem?.id
-                            ?? directlyOpenedFile.map { FileIdentity(url: $0) })
-                    case .stayInPlace:
-                        session.setItems(sorted, preferredIndex: session.currentIndex)
+            if let file = pendingDirectOpenURL {
+                // FolderSession normally falls back to a nearby slot on removal. That is
+                // appropriate for navigation, never for an explicit open of a missing file.
+                // Scanning the same directory may spell /var as /private/var.
+                let target = sorted.firstIndex { $0.displayName == file.lastPathComponent }
+                    ?? Self.indexOfAlternateSpelling(file, in: sorted)
+                guard let target else {
+                    session.setItems([], reason: .navigation)
+                    if SupportedImageTypes.isCandidate(file) {
+                        let message = "无法打开“\(file.lastPathComponent)”，文件不存在或无法读取。"
+                        viewerState.apply(error: message)
+                        errorLabel.stringValue = message
+                        errorLabel.isHidden = viewerMode != .image
                     }
+                    return
+                }
+                pendingDirectOpenURL = nil
+                session.setItems(sorted, preferredIndex: target, reason: .navigation)
+            } else if case .first = selection {
+                session.setItems(sorted, preferredIndex: 0, reason: .navigation)
+                folderBrowser?.reload(.navigation)
+            } else {
+                switch settings.deleteFollowUp {
+                case .smart:
+                    session.setItems(sorted, preferredIdentity: session.currentItem?.id
+                        ?? directlyOpenedFile.map { FileIdentity(url: $0) })
+                case .stayInPlace:
+                    session.setItems(sorted, preferredIndex: session.currentIndex)
                 }
             }
         } catch {
@@ -944,6 +1023,15 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             watcher.stop()
             folderAccessStore.noteReadFailure(failure)
             showFolderPermissionPromptIfNeeded(failure, generation: generation)
+        }
+    }
+
+    private static func indexOfAlternateSpelling(_ file: URL, in items: [FolderItem]) -> Int? {
+        let identity = FolderScanner.identity(for: file)
+        guard identity.inode != nil else { return nil }
+        return items.firstIndex {
+            $0.displayName.caseInsensitiveCompare(file.lastPathComponent) == .orderedSame
+                && $0.id.refersToSameFile(as: identity)
         }
     }
 
@@ -1022,25 +1110,47 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     }
 
     func cancelFolderRequest() {
+        guard folderRequestsEnabled else { return }
         folderRequestsEnabled = false
-        decodeRequestGeneration += 1
-        stopAnimation()
         folderRequestGeneration += 1
         watcher.stop()
+        watchSelectedFile(nil)
+        sortTask?.cancel()
         failedFolderRequest = nil
-        let coordinator = self.coordinator
-        Task { await coordinator.cancelAll() }
+        pendingDirectOpenURL = nil
+        gallerySelection = nil
+        folderBrowser?.teardown()
+        folderBrowser?.clearCachedThumbnails(reloadVisible: false)
+        session.setItems([])
+        loadCurrentImage()
+        thumbnailCacheGeneration &+= 1
+        thumbnailCache.removeAll()
+        thumbnailRetryQueued.removeAll()
+        for task in inFlightThumbnails.values { task.cancel() }
+        cancelGalleryThumbnails()
+        Task { [coordinator, thumbnails] in
+            await coordinator.cancelAll()
+            await coordinator.purgeCache(keeping: nil)
+            await thumbnails.purge()
+        }
     }
 
     public func reloadWithCurrentSort() {
-        guard let directory = session.directory else { return }
+        sortTask?.cancel()
+        guard folderRequestsEnabled, !session.items.isEmpty else { return }
         let generation = folderRequestGeneration
-        Task { [weak self] in
-            guard let self else { return }
-            let identity = self.session.currentItem?.id
-            let sorted = await self.sortedItems(self.session.items)
-            guard self.isCurrentFolderRequest(generation, directory: directory) else { return }
-            self.session.setItems(sorted, preferredIdentity: identity)
+        sortTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            // Metadata or removal may republish a newer list while the sort runs.
+            // Never restore the previous list, or the selection from before the await.
+            while !Task.isCancelled, self.folderRequestGeneration == generation {
+                let revision = self.session.itemsRevision
+                let sorted = await self.sortedItems(self.session.items)
+                guard !Task.isCancelled, self.folderRequestGeneration == generation else { return }
+                guard self.session.itemsRevision == revision else { continue }
+                self.session.setItems(sorted, preferredIdentity: self.session.currentItem?.id, reason: .sort)
+                return
+            }
         }
     }
 
@@ -1048,21 +1158,33 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
 
     private func loadCurrentImage() {
         decodeRequestGeneration += 1
-        guard let item = session.currentItem else {
-            stopAnimation()
-            requestedItem = nil
-            viewerState.clearForNewImage()
+        pendingPageIndex = nil
+        loadState = .empty
+        navigatorPreviewTask?.cancel()
+        minimap.setPreviewImage(nil)
+        stopAnimation()
+        clearNativeDetail()
+        inFlightLevel = nil
+        detailCapability.removeAll()
+        resizeUpgradeWorkItem?.cancel()
+        resizeUpgradeWorkItem = nil
+        displayedLevel = .native
+        errorLabel.isHidden = true
+        viewerState.errorMessage = nil
+        guard let item = session.currentItem, viewerMode == .image else {
+            // Grid selection only updates the highlight. A double-click or return to image
+            // mode will load the selected source. Never run a full decode for a hidden canvas.
+            if session.currentItem == nil { gallerySelection = nil }
             viewerState.applyEmptyState()
-            canvas.renderImage = nil
-            errorLabel.isHidden = true
             onTitleChanged?(nil)
             refreshTitlebarReadout()
-            renderEmptyState()
-            // No image, so no native detail: without this the pass for the deleted image kept
-            // running, its tile arrivals kept scheduling publications, and its textures stayed
-            // resident (measured: 12 resident textures and 12 cached tiles after the last item went
-            // away, with the plan still set).
-            clearNativeDetail()
+            if viewerMode == .image { renderEmptyState() }
+            guard folderRequestsEnabled else { return }
+            let generation = decodeRequestGeneration
+            Task { [weak self] in
+                guard let self, self.decodeRequestGeneration == generation else { return }
+                await self.coordinator.cancelAll()
+            }
             return
         }
 
@@ -1076,27 +1198,11 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         // The new picture's own fit is allowed again: the flag only protects a zoom made *while this
         // load was in flight*.
         userMovedViewportWhileLoading = false
-        stopAnimation()
-        // Tiles belong to one source: drop them with the image, and stop any pass still
-        // reading the previous file.
-        clearNativeDetail()
-        inFlightLevel = nil
-        detailCapability.removeAll()
-        // A pending resize upgrade belongs to the image being replaced.
-        resizeUpgradeWorkItem?.cancel()
-        resizeUpgradeWorkItem = nil
-        displayedLevel = .native
-        errorLabel.isHidden = true
-        viewerState.errorMessage = nil
         onTitleChanged?(item.displayName)
         drawer.setCurrentIndex(index)
         drawer.scrollCurrentIntoView()
         refreshTitlebarReadout()
 
-        // Remember what is being asked for, so the second callback of the same publication does not
-        // ask again. The version travels with it: a replacement while the decode runs is a different
-        // request and must not be mistaken for this one.
-        requestedItem = (item.url, SourceFileIdentity.read(at: item.url).versionToken)
         startDecode(url: item.url, previous: previous, next: next,
                     direction: direction, target: currentDecodeTarget())
     }
@@ -1124,8 +1230,8 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
                              direction: NavigationDirection, target: DecodeTarget) {
         decodeRequestGeneration += 1
         let generation = decodeRequestGeneration
-        let version = SourceFileIdentity.read(at: url).versionToken
-        isDecodingCurrentItem = true
+        let source = ViewerSource(url)
+        if loadState != .displayed(source) { loadState = .loading(source) }
         if let size = session.currentItem?.pixelSize, size.width > 0 {
             inFlightLevel = DecodeBudget.level(
                 sourceLongEdge: Int(max(size.width, size.height)), budget: target.maxPixelSize)
@@ -1133,15 +1239,14 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         // Re-evaluate the placeholder now: the decode has started, so "no image yet"
         // means "decoding", not "nothing here".
         refreshEmptyState()
-        Task { [weak self] in
-            guard let self, self.decodeRequestGeneration == generation else { return }
-            _ = await self.coordinator.show(item: url, previous: previous, next: next,
-                                            direction: direction, target: target, streamAnimationFrames: false) { event in
+        Task { [weak self, coordinator] in
+            guard self?.decodeRequestGeneration == generation else { return }
+            _ = await coordinator.show(item: url, previous: previous, next: next, direction: direction,
+                                       target: target, streamAnimationFrames: false) { [weak self] event in
                 Task { @MainActor in
-                    guard self.decodeRequestGeneration == generation,
-                          self.session.currentItem?.url == url,
-                          SourceFileIdentity.read(at: url).versionToken == version else { return }
-                    self.handle(event: event)
+                    guard let self, self.decodeRequestGeneration == generation,
+                          self.session.currentItem?.url == url, source.isCurrent else { return }
+                    self.handle(event: event, source: source, pageIndex: target.pageIndex)
                 }
             }
         }
@@ -1368,7 +1473,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         // ignored instead of wiping the pass that replaced this one.
         detailLifecycleEpoch &+= 1
         let epoch = detailLifecycleEpoch
-        Task { await self.nativeDetail.stopAndPurge(epoch: epoch) }
+        Task { [nativeDetail] in await nativeDetail.stopAndPurge(epoch: epoch) }
     }
 
     /// Runs the real detail update for the current viewport, without going through the image load
@@ -1627,7 +1732,9 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
 
     private func upgradeLevelForCurrentGeometry() {
         resizeUpgradeWorkItem = nil
-        guard let item = session.currentItem, let descriptor = viewerState.descriptor else { return }
+        guard pendingPageIndex == nil, viewerMode == .image, folderRequestsEnabled,
+              let item = session.currentItem, let descriptor = viewerState.descriptor,
+              loadState == .displayed(ViewerSource(item.url)) else { return }
         // Still moving: wait for the geometry to settle instead of starting a decode
         // the next resize would invalidate.
         guard !canvas.isInteracting else {
@@ -1661,27 +1768,19 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
                     previous: index > 0 ? session.items[index - 1].url : nil,
                     next: index + 1 < session.items.count ? session.items[index + 1].url : nil,
                     direction: .unknown,
-                    target: DecodeTarget(maxPixelSize: DecodeBudget.pixelBudget(for: level)))
+                    target: DecodeTarget(maxPixelSize: DecodeBudget.pixelBudget(for: level),
+                                         pageIndex: viewerState.pageIndex))
     }
 
-    private func handle(event: DecodeEvent) {
+    private func handle(event: DecodeEvent, source: ViewerSource, pageIndex: Int) {
+        pendingPageIndex = nil
+        inFlightLevel = nil
         switch event {
         case let .head(head):
-            requestedItem = nil
-            // The image (or its replacement) is on screen, so the HUD's readout is worth showing.
-            // This is the load/change trigger; it is deliberately not driven by the decode
-            // starting, which would show a readout for an image that has not arrived.
-            let url = head.descriptor.sourceURL
-            let version = SourceFileIdentity.read(at: url).versionToken
-            // A new *picture* starts fitted; another decode of the same file at another level is not
-            // a new picture and must not touch the zoom the user chose.
-            let isNewPicture = url != displayedItemURL || version != displayedItemVersion
-            displayedItemURL = url
-            displayedItemVersion = version
-            viewerState.apply(head: head, startsFitted: isNewPicture)
+            let isNewPicture = loadState != .displayed(source)
+            loadState = .displayed(source)
             displayedLevel = head.level
-            inFlightLevel = nil
-            isDecodingCurrentItem = false
+            viewerState.apply(head: head, startsFitted: isNewPicture, pageIndex: pageIndex)
             errorLabel.isHidden = true
             // The drawer asks for its thumbnails as soon as its cells exist, which is usually before
             // the first bitmap arrives. For an oversized file the current item has no bitmap yet at
@@ -1702,9 +1801,12 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
                 viewerState.apply(frame: frame)
             }
         case let .failure(message):
-            requestedItem = nil
-            isDecodingCurrentItem = false
-            inFlightLevel = nil
+            if loadState == .displayed(source), viewerState.currentImage != nil {
+                // Keep the last good page or proxy when a refinement fails.
+                presentTransientError(message)
+                return
+            }
+            loadState = .failed(source)
             viewerState.apply(error: message)
             errorLabel.stringValue = message
             errorLabel.isHidden = message.isEmpty
@@ -1730,7 +1832,8 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             setEmptyState(visible: false)
             return
         }
-        if isDecodingCurrentItem {
+        let awaitingFile = pendingDirectOpenURL.map(SupportedImageTypes.isCandidate) == true && folderReadFailure == nil
+        if loadState.isLoading || awaitingFile {
             guard canvas.renderImage == nil else {
                 setEmptyState(visible: false)
                 return
@@ -1776,7 +1879,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         publicationStats.maxPendingPublications = max(publicationStats.maxPendingPublications,
                                                      publicationStats.pendingPublications)
         let interval = publicationCoalescingInterval
-        let run: () -> Void = { [weak self] in self?.runScheduledPublication() }
+        let run: @MainActor @Sendable () -> Void = { [weak self] in self?.runScheduledPublication() }
         if interval > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: run)
         } else {
@@ -1807,11 +1910,19 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     }
 
     private func setEmptyState(visible: Bool) {
+        let visible = visible && viewerMode == .image
         emptyState.isHidden = !visible
         emptyState.alphaValue = visible ? 1 : 0
     }
 
     private func refreshCanvas() {
+        let wantsFit = viewerState.consumeFitRequest()
+        if wantsFit && (canvas.viewport.normalizedQuarterTurns != 0 || canvas.viewport.mirroredHorizontally) {
+            var viewport = canvas.viewport
+            viewport.viewRotationQuarterTurns = 0
+            viewport.mirroredHorizontally = false
+            canvas.viewport = viewport
+        }
         // Publish pixels and geometry together: the bitmap may be a bounded proxy,
         // so the descriptor is what tells the canvas how large the source is.
         if let bitmap = viewerState.currentImage, let descriptor = viewerState.descriptor {
@@ -1826,7 +1937,6 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         // still decoding, which is the case that made pinch-to-zoom look broken after opening a
         // large file from the folder browser: the gesture worked, and then the arrival of the
         // picture reset it seconds later.
-        let wantsFit = viewerState.consumeFitRequest()
         let keepUserZoom = userMovedViewportWhileLoading
         userMovedViewportWhileLoading = false
         let appliesFit = viewerState.currentImage == nil || (wantsFit && !keepUserZoom)
@@ -1884,7 +1994,6 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         canvas.animationFrame = nil
         animationTimeline = nil; animationClock = AnimationMediaClock()
         animationLastSequence = -1; animationClockStarted = false; animationCompleted = false
-        onDemandFrameTask?.cancel(); onDemandFrameTask = nil
     }
 
     private func startAnimationTimer() {
@@ -1982,7 +2091,6 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     private func rebuildDrawer() {
         // A drawer rebuild never touches the canvas frame or zoom: it only
         // overlays an existing region, and rows are virtualized.
-        listedURLs = Set(session.items.map(\.url))
         drawer.thumbnailProvider = { [weak self] item in self?.thumbnailCache[item.url]?.image }
         drawer.onThumbnailNeeded = { [weak self] index, item in
             self?.requestThumbnail(at: index, for: item)
@@ -2037,14 +2145,13 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     }
 
     private func requestThumbnail(at index: Int, for item: FolderItem) {
-        guard thumbnailCache[item.url] == nil else { return }
+        guard folderRequestsEnabled, thumbnailCache[item.url] == nil else { return }
         guard inFlightThumbnails[item.url] == nil else {
             // One request per URL at a time. The retry is queued and only started if this request
             // turns out to have produced a placeholder.
             thumbnailRetryQueued.insert(item.url)
             return
         }
-        inFlightThumbnails[item.url] = true
         let generation = thumbnailCacheGeneration
         thumbnailRequestCount += 1
         thumbnailRequestsPerURL[item.url, default: 0] += 1
@@ -2052,18 +2159,20 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         activeThumbnailRequestsPerURL[item.url, default: 0] += 1
         maxConcurrentThumbnailRequestsPerURL = max(maxConcurrentThumbnailRequestsPerURL,
                                                    activeThumbnailRequestsPerURL[item.url] ?? 0)
-        Task { [weak self] in
+        inFlightThumbnails[item.url] = Task { [weak self] in
             guard let self else { return }
+            let source = ViewerSource(item.url)
             // `nil` leaves the cell as a placeholder: an oversized neighbour is not
             // worth a full-stream decode for a 300 px cell.
-            let image = await self.thumbnailImage(for: item)
-            self.finishThumbnailRequest(item, image: generation == self.thumbnailCacheGeneration ? image : nil)
+            let image = Task.isCancelled ? nil : await self.thumbnailImage(for: item)
+            let current = !Task.isCancelled && generation == self.thumbnailCacheGeneration && source.isCurrent
+            self.finishThumbnailRequest(item, image: current ? image : nil, version: source.version.versionToken)
         }
     }
 
     /// Clears the request state first, so a queued retry can start immediately rather than being
     /// deferred behind the request that just ended.
-    private func finishThumbnailRequest(_ item: FolderItem, image: CGImage?) {
+    private func finishThumbnailRequest(_ item: FolderItem, image: CGImage?, version: String) {
         // Consumed by every completion, successful or not: the queued retry describes "this item had
         // no bitmap yet", and once a request has completed there is nothing left for it to do. The
         // success path used to return before this line, leaving the entry set so a later state could
@@ -2079,7 +2188,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             if listedURLs.contains(item.url) {
                 thumbnailDeliverySequence += 1
                 thumbnailCache[item.url] = DrawerThumbnail(
-                    image: image, version: SourceFileIdentity.read(at: item.url).versionToken,
+                    image: image, version: version,
                     sequence: thumbnailDeliverySequence)
             }
             // Delivered by URL: the row captured when the request started may now belong to a
@@ -2120,9 +2229,10 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     /// thumbnail request and could "pass" while proving nothing.
     func thumbnailImage(for item: FolderItem) async -> CGImage? {
         if let hook = thumbnailPauseHook { await hook() }
+        guard !Task.isCancelled else { return nil }
         // The *displayed* file, not the selected one: a selection that has moved onto a file still
         // decoding would otherwise be shown the previous picture's pixels.
-        if item.url == session.currentItem?.url,
+        if case let .displayed(source) = loadState, source.url == item.url, source.isCurrent,
            let bitmap = viewerState.currentImage {
             return await thumbnails.preview(from: bitmap, maxPixelSize: Self.drawerThumbnailPixelSize)
         }
@@ -2229,7 +2339,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             return delivered.version == SourceFileIdentity.read(at: url).versionToken
         }
     }
-    private var inFlightThumbnails: [URL: Bool] = [:]
+    private var inFlightThumbnails: [URL: Task<Void, Never>] = [:]
     /// Retries that arrived while a request was already running for the same URL. Starting a second
     /// request instead is what the state machine has to prevent.
     private var thumbnailRetryQueued: Set<URL> = []
@@ -2312,6 +2422,8 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     private func syncChromePresence() {
         let now = Date().timeIntervalSinceReferenceDate
         let hasImage = viewerState.currentImage != nil
+        let zoomed = hasImage && canvas.viewport.isZoomedIn
+        if chrome.isZoomedIn != zoomed { chrome.setZoomedIn(zoomed, at: now) }
         chrome.toolDock.setHasImage(hasImage, at: now)
         chrome.navigation.setHasImage(hasImage, at: now)
         // A first image has no previous and a last one has no next, so the control is not merely
@@ -2411,6 +2523,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     /// area exactly as a drawer pin does — Fit stays Fit, a manual zoom keeps its level.
     private func applyTitlebarMode() {
         guard let window = view.window as? ViewerWindow else { return }
+        window.showsFilename = settings.showTopFilename
         let mode = effectiveTitlebarMode()
         guard window.titlebarMode != mode else { return }
         let previousCenter = canvas.viewport.normalizedCenter
@@ -2423,7 +2536,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         appliedTitlebarState = nil
         view.layoutSubtreeIfNeeded()
         var viewport = canvas.viewport
-        viewport.fitScale = ViewportState.fitScale(imagePixels: canvas.imagePixelSize,
+        viewport.fitScale = ViewportState.fitScale(imagePixels: canvas.displayedPixelSize,
                                                   viewPoints: canvas.bounds.size)
         if wasAtFit {
             viewport.zoomScale = viewport.fitScale
@@ -2505,6 +2618,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         // The HUD auto-hides: it follows its own idle model, which already folds in the image's
         // presence and the immersive state.
         setChrome(drawer, visible: snapshot.drawer && !immersive)
+        if !snapshot.minimap { minimap.cancelDrag() }
         setChrome(minimap, visible: snapshot.minimap && !immersive)
         setChrome(infoCard, visible: !immersive && isInfoCardVisible)
         applyNavigationVisibility()
@@ -2544,7 +2658,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         view.layoutSubtreeIfNeeded()
 
         var viewport = canvas.viewport
-        viewport.fitScale = ViewportState.fitScale(imagePixels: canvas.imagePixelSize,
+        viewport.fitScale = ViewportState.fitScale(imagePixels: canvas.displayedPixelSize,
                                                    viewPoints: canvas.bounds.size)
         if wasAtFit {
             // Fit stays Fit, now measured against the smaller area.
@@ -2693,6 +2807,22 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
          chrome.toolDock.hasImage)
     }
 
+    /// This region remains discoverable even after the view has faded out. Extend
+    /// through the outer margins so aiming at the corner also works. Hidden views
+    /// never participate in click hit-testing.
+    private var minimapRevealZone: CGRect {
+        guard !minimap.frame.isEmpty else { return .zero }
+        return CGRect(x: minimap.frame.minX, y: canvas.frame.minY,
+                      width: canvas.frame.maxX - minimap.frame.minX,
+                      height: minimap.frame.maxY - canvas.frame.minY)
+            .insetBy(dx: -0.5, dy: -0.5)
+    }
+
+    func endMinimapInteraction() {
+        minimap.cancelDrag()
+        chrome.setMinimapEngaged(false, at: Date().timeIntervalSinceReferenceDate)
+    }
+
     func zone(forRootPoint point: CGPoint) -> ViewerPointerZone {
         zoneGeometry.zone(for: point, in: rootView.bounds,
                           drawerVisible: chrome.drawerVisible,
@@ -2705,6 +2835,8 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         let now = Date().timeIntervalSinceReferenceDate
         chrome.pointerMoved(at: now)
         syncChromePresence()
+        let overMinimap = viewerMode == .image && minimapRevealZone.contains(point)
+        chrome.setMinimapEngaged(overMinimap || minimap.isDraggingViewport, at: now)
         chrome.toolDock.setPointer(inZone: toolDockRevealZone.contains(point), at: now)
         let zones = floatingNavigationRevealZones
         chrome.navigation.setPointer(previousSide: zones.previous.contains(point),
@@ -2727,9 +2859,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             // The pointer being over the drawer is activity, nothing more: it cannot open or
             // close anything.
             chrome.pointerOverDrawer(at: now)
-        case .minimapSurface:
-            chrome.zoomActivity(at: now)
-        case .canvas:
+        case .minimapSurface, .canvas:
             break
         }
 
@@ -2752,8 +2882,12 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         case .randomImage: return session.items.count > 1
         case .firstImage: return (session.currentIndex ?? 0) > 0
         case .lastImage: return session.currentIndex.map { $0 < session.items.count - 1 } ?? false
-        case .copyFilePath, .revealInFinder, .moveToTrash, .moveToTrashWithoutConfirmation:
-            return session.currentItem != nil
+        case .copyImage:
+            guard viewerMode == .image, let item = session.currentItem,
+                  viewerState.currentImage != nil else { return false }
+            return loadState == .displayed(ViewerSource(item.url))
+        case .copyFilePath, .revealInFinder: return session.currentItem != nil
+        case .moveToTrash, .moveToTrashWithoutConfirmation: return trashTarget != nil
         case .open, .openFolder, .settings, .close, .toggleFullScreen, .toggleAlwaysOnTop:
             return true
         case .browseFolder, .toggleThumbnailDrawer, .toggleSortDirection:
@@ -2843,9 +2977,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         case .showImageInfo:
             showImageInfo()
         case .toggleSortDirection:
-            let settings = AppSettings.shared
-            settings.sortDirection = settings.sortDirection == .ascending ? .descending : .ascending
-            reloadWithCurrentSort()
+            session.changeSort(direction: session.sortDirection == .ascending ? .descending : .ascending)
         case .copyImage:
             copyImageToPasteboard()
         case .browseFolder:
@@ -2862,22 +2994,16 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     }
 
     private func goToPage(_ delta: Int) {
-        guard viewerState.isMultiPage, let descriptor = viewerState.descriptor else { return }
-        let next = viewerState.pageIndex + delta
-        guard next >= 0, next < descriptor.pageCount else { return }
-        viewerState.pageIndex = next
-        regenerateNavigatorPreview()
-        let url = descriptor.sourceURL
-        onDemandFrameTask?.cancel()
-        onDemandFrameTask = Task { [weak self] in
-            let decoder = ImageIODecoder()
-            if let frame = try? await decoder.decodeFrame(url, index: next) {
-                await MainActor.run {
-                    self?.viewerState.apply(frame: frame)
-                    self?.refreshTitlebarReadout()
-                }
-            }
-        }
+        guard viewerMode == .image, viewerState.isMultiPage, let descriptor = viewerState.descriptor,
+              let item = session.currentItem, loadState == .displayed(ViewerSource(item.url)) else { return }
+        let next = (pendingPageIndex ?? viewerState.pageIndex) + delta
+        guard (0..<descriptor.pageCount).contains(next) else { return }
+        // Pages use the same versioned, bounded publication path as the initial image. Keep
+        // the committed page and its metadata intact until the new page actually arrives.
+        pendingPageIndex = next
+        var target = currentDecodeTarget()
+        target.pageIndex = next
+        startDecode(url: item.url, previous: nil, next: nil, direction: .unknown, target: target)
     }
 
     /// Non-modal error surface: shown inline, recorded in state, cleared by the
@@ -2889,17 +3015,31 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     }
 
     private var pendingTrashConfirmation = false
+    var trashFile: (URL) throws -> Void = { url in
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+
+    /// Recheck at dispatch too. Keyboard, dock and context actions can bypass menu validation.
+    private var trashTarget: ViewerSource? {
+        guard folderRequestsEnabled, !pendingTrashConfirmation, let item = session.currentItem,
+              pendingDirectOpenURL == nil || (folderReadFailure != nil && pendingDirectOpenURL == item.url),
+              let source = viewerMode == .image ? loadState.resolved : gallerySelection,
+              source.url == item.url, source.version.exists, source.isCurrent else { return nil }
+        return source
+    }
 
     private func requestMoveCurrentToTrash() {
-        guard settings.confirmBeforeTrash, let item = session.currentItem else {
+        guard let confirmed = trashTarget, let item = session.currentItem else { return }
+        guard settings.confirmBeforeTrash else {
             moveCurrentToTrash()
             return
         }
-        guard !pendingTrashConfirmation else { return }
-        let confirmedVersion = SourceFileIdentity.read(at: item.url).versionToken
         let alert = NSAlert()
         alert.messageText = "将“\(item.displayName)”移到废纸篓？"
-        alert.informativeText = "可以从废纸篓恢复。⌘Delete 会直接移到废纸篓。"
+        alert.informativeText = "可以从废纸篓恢复。"
+        if let shortcut = ShortcutStore.shared.shortcut(for: .moveToTrashWithoutConfirmation) {
+            alert.informativeText += "\(shortcut.displayString) 会直接移到废纸篓。"
+        }
         alert.addButton(withTitle: "移到废纸篓")
         alert.addButton(withTitle: "取消")
         guard let window = view.window else { return }
@@ -2909,7 +3049,7 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
             self.pendingTrashConfirmation = false
             guard response == .alertFirstButtonReturn,
                   self.session.currentItem?.id == item.id else { return }
-            guard SourceFileIdentity.read(at: item.url).versionToken == confirmedVersion else {
+            guard self.trashTarget == confirmed else {
                 self.presentTransientError("文件已发生变化，请重新确认移到废纸篓。")
                 return
             }
@@ -2918,10 +3058,9 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
     }
 
     private func moveCurrentToTrash() {
-        guard let item = session.currentItem else { return }
-        var resulting: NSURL?
+        guard let target = trashTarget, let item = session.currentItem else { return }
         do {
-            try FileManager.default.trashItem(at: item.url, resultingItemURL: &resulting)
+            try trashFile(target.url)
         } catch {
             // A failed Trash keeps the current item and leaves the viewer usable.
             presentTransientError("无法移到废纸篓：\(error.localizedDescription)")
@@ -2929,7 +3068,6 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         }
         errorLabel.isHidden = true
         viewerState.errorMessage = nil
-        _ = resulting
         switch settings.deleteFollowUp {
         case .smart:
             // Prefer the next image, then the previous one, then empty.
@@ -3008,10 +3146,10 @@ public final class ViewerViewController: NSViewController, ViewerCommandHandling
         // smaller than the source it stands for.
         applyNavigatorSize(for: descriptor.displayPixelSize)
         let maxPixel = NavigatorView.previewPixelSize
-        Task { [weak self] in
-            guard let self else { return }
-            let preview = await self.thumbnails.preview(from: image, maxPixelSize: maxPixel)
-            guard !Task.isCancelled else { return }
+        navigatorPreviewTask?.cancel()
+        navigatorPreviewTask = Task { [weak self, thumbnails] in
+            let preview = await thumbnails.preview(from: image, maxPixelSize: maxPixel)
+            guard let self, !Task.isCancelled, self.viewerState.currentImage === image else { return }
             self.minimap.setPreviewImage(preview)
             self.refreshMinimap()
         }
@@ -3138,6 +3276,7 @@ extension ViewerViewController: FolderBrowserHost {
     /// cache are the same actor, so a thumbnail decoded for one mode is a hit in the other.
     func requestGalleryThumbnail(for item: FolderItem, index: Int, maxPixelSize: Int,
                                  completion: @escaping (Int, CGImage?, GalleryThumbnailSkip) -> Void) {
+        guard folderRequestsEnabled else { return }
         galleryThumbnailTasks[item.url.path]?.cancel()
         let requestID = UUID()
         galleryThumbnailRequestIDs[item.url.path] = requestID
@@ -3148,12 +3287,7 @@ extension ViewerViewController: FolderBrowserHost {
         // filled at all for a file whose thumbnail would cost a whole-stream decode. The result is
         // remembered at this size, so the grid and the drawer are free from then on.
         //
-        // "On screen" is `displayedItem*`, not the session's selection: while a large file decodes
-        // — measured at ~20 s for a 1.9 GB PNG — the canvas still holds the *previous* picture, and
-        // resampling that for the newly selected file put another image's thumbnail in the cell
-        // (reported: the cell for a 48,000 × 32,000 PNG showed the JPEG that was open before it).
-        if item.url == displayedItemURL,
-           SourceFileIdentity.read(at: item.url).versionToken == displayedItemVersion,
+        if case let .displayed(source) = loadState, source.url == item.url, source.isCurrent,
            let bitmap = viewerState.currentImage {
             let preview = Task { [weak self] in
                 guard let self else { return }
@@ -3220,12 +3354,15 @@ extension ViewerViewController: FolderBrowserHost {
     /// scans its parent. It scans the chosen folder, hands the session the new list, and — because
     /// the caller is the browser — leaves the mode alone.
     func openFolder(_ url: URL) {
+        needsFinderOrder = false
         folderRequestsEnabled = true
         directlyOpenedFile = nil
         pendingDirectOpenURL = nil
         let directory = folderAccessStore.directoryForOpening(url)
+        let changedFolder = session.directory != directory
         let generation = beginFolderRequest(directory)
         clearFolderReadFailure()
+        if changedFolder && !session.items.isEmpty { session.setItems([], reason: .navigation) }
         Task { [weak self] in
             await self?.readFolder(directory, generation: generation, selection: .first)
         }

@@ -24,7 +24,7 @@ public struct ImageIODecoder: ImageDecoding {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
                 throw ImageDecodeError.cannotCreateSource
             }
-            let descriptor = try Self.descriptor(for: source, url: url)
+            let descriptor = try Self.descriptor(for: source, url: url, pageIndex: target.pageIndex)
             let index = descriptor.animated ? 0 : try Self.selectIndex(source: source, descriptor: descriptor, target: target)
             let poster = !descriptor.animated && CGImageSourceGetType(source) as String? == "public.png" ? try APNGFirstFrame.read(from: url) : nil
             let decoded: (image: CGImage, level: DecodeLevel)?
@@ -63,11 +63,12 @@ public struct ImageIODecoder: ImageDecoding {
             }
             let count = CGImageSourceGetCount(source)
             guard index >= 0, index < count else { throw ImageDecodeError.pageOutOfBounds }
-            // Animation frames and TIFF pages deliberately take the *pre-Task-3* path:
-            // a lazy native decode with no materialization. Frames are small, animation
-            // budgeting is out of scope for this iteration, and materializing every frame
-            // measured as an animation regression (24.6 materializations per second while
-            // only ~8 frames/s reach the screen). Stills keep the A3 win.
+            if CGImageSourceGetType(source) as String? == UTType.tiff.identifier {
+                guard let page = Self.decodeLimited(source: source, index: index, target: target) else {
+                    throw ImageDecodeError.noDisplayableImage
+                }
+                return DecodedFrame(image: page.image, index: index, duration: nil)
+            }
             let poster = index == 0 && CGImageSourceGetType(source) as String? == "public.png" ? try APNGFirstFrame.read(from: url) : nil
             guard let image = poster?.decode(maxPixelSize: target.maxPixelSize) ?? Self.decodeOriented(source: source, index: index) else {
                 throw ImageDecodeError.noDisplayableImage
@@ -112,21 +113,23 @@ public struct ImageIODecoder: ImageDecoding {
 
     // MARK: - Internals
 
-    static func descriptor(for source: CGImageSource, url: URL) throws -> ImageDescriptor {
+    static func descriptor(for source: CGImageSource, url: URL, pageIndex: Int = 0) throws -> ImageDescriptor {
         let count = CGImageSourceGetCount(source)
-        guard count > 0, let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+        guard count > 0 else { throw ImageDecodeError.noDisplayableImage }
+        let type = CGImageSourceGetType(source) as String?
+        let isMultiPage = type.flatMap { UTType($0) }?.conforms(to: .tiff) == true
+        let index = isMultiPage ? pageIndex : 0
+        guard (0..<count).contains(index) else { throw ImageDecodeError.pageOutOfBounds }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil)
             as? [CFString: Any] else {
             throw ImageDecodeError.noDisplayableImage
         }
-        let type = CGImageSourceGetType(source) as String?
-        let utilType = type.flatMap { UTType($0) }
         let pixelWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
         let pixelHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
         let orientationRaw = (properties[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value ?? 1
         let orientation = CGImagePropertyOrientation(rawValue: orientationRaw) ?? .up
 
-        let isMultiPage = utilType?.conforms(to: .tiff) == true
-        let durations = frameDurations(source: source)
+        let durations = isMultiPage ? [] : frameDurations(source: source)
         let animated = !isMultiPage && count > 1 && !durations.isEmpty
 
         // A multi-representation ICO reports its largest embedded size as the

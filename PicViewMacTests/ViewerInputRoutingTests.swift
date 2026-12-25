@@ -138,6 +138,27 @@ final class ViewerInputRoutingTests: XCTestCase {
         XCTAssertEqual(viewer.canvasViewForTesting.viewport.zoomScale, 1.25, accuracy: 0.0001)
     }
 
+    func testWheelAndPinchOverTheNavigatorStillZoomTheImage() throws {
+        let (controller, viewer) = try makeViewer()
+        defer { TestAppKit.close(controller) }
+        let canvas = viewer.canvasViewForTesting
+        canvas.wheelMode = .zoom
+        let navigator = try XCTUnwrap(viewer.chromeViewsForTesting["minimap"] as? NavigatorView)
+        navigator.setPreviewImage(Fixtures.thumbnail())
+        navigator.isHidden = false
+        navigator.alphaValue = 1
+        viewer.view.layoutSubtreeIfNeeded()
+        let point = CGPoint(x: navigator.frame.midX, y: navigator.frame.midY)
+        let target = try XCTUnwrap(viewer.view.hitTest(point))
+        XCTAssertTrue(target === navigator)
+        let location = viewer.view.convert(point, to: nil)
+        target.scrollWheel(with: ViewerWheelEvent(point: location))
+        let afterWheel = canvas.viewport.zoomScale
+        XCTAssertGreaterThan(afterWheel, 1)
+        target.magnify(with: ViewerPinchEvent(point: location))
+        XCTAssertEqual(canvas.viewport.zoomScale, afterWheel * 1.25, accuracy: 0.0001)
+    }
+
     func testTheRootDoesNotRouteGesturesIntoAHiddenImageMode() throws {
         let (controller, viewer) = try makeViewer()
         defer { TestAppKit.close(controller) }

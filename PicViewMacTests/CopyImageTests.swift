@@ -12,9 +12,17 @@ import AppKit
 @MainActor
 final class CopyImageTests: XCTestCase {
 
+    private var pasteboard: NSPasteboard!
+
+    override func tearDown() async throws {
+        pasteboard.releaseGlobally()
+        try await super.tearDown()
+    }
+
     override func setUp() async throws {
         try await super.setUp()
         TestAppKit.ensureApplication()
+        pasteboard = NSPasteboard.withUniqueName()
     }
 
     // MARK: - Fixtures
@@ -61,8 +69,7 @@ final class CopyImageTests: XCTestCase {
         let (controller, viewer) = try makeViewer(url)
         defer { controller.close() }
 
-        XCTAssertTrue(viewer.copyImageToPasteboard())
-        let pasteboard = NSPasteboard.general
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
 
         let types = Set(pasteboard.types ?? [])
         XCTAssertTrue(types.contains(.fileURL), "the original is offered by reference")
@@ -83,9 +90,9 @@ final class CopyImageTests: XCTestCase {
         defer { controller.close() }
         guard let onScreen = viewer.viewerState.currentImage else { return XCTFail("no image") }
 
-        XCTAssertTrue(viewer.copyImageToPasteboard())
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
 
-        let data = try XCTUnwrap(NSPasteboard.general.data(forType: .tiff),
+        let data = try XCTUnwrap(pasteboard.data(forType: .tiff),
                                  "reading the type is what makes the provider produce it")
         let rep = try XCTUnwrap(NSBitmapImageRep(data: data))
         XCTAssertEqual(rep.pixelsWide, onScreen.width,
@@ -103,7 +110,7 @@ final class CopyImageTests: XCTestCase {
         defer { controller.close() }
 
         let before = ThumbnailPipelineMetrics.decodedFilePaths
-        XCTAssertTrue(viewer.copyImageToPasteboard())
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
         XCTAssertTrue(ThumbnailPipelineMetrics.decodedFilePaths.subtracting(before).isEmpty,
                       "copy must not read the file at all")
         XCTAssertEqual(viewer.copyCount, 1)
@@ -116,9 +123,9 @@ final class CopyImageTests: XCTestCase {
         defer { controller.close() }
         let viewer = controller.viewerViewController
         _ = viewer.view
-        NSPasteboard.general.clearContents()
-        XCTAssertFalse(viewer.copyImageToPasteboard())
-        XCTAssertTrue((NSPasteboard.general.types ?? []).isEmpty,
+        pasteboard.clearContents()
+        XCTAssertFalse(viewer.copyImageToPasteboard(to: pasteboard))
+        XCTAssertTrue((pasteboard.types ?? []).isEmpty,
                       "a failed copy must not leave a half-written pasteboard behind")
         let menu = viewer.canvasContextMenu()
         let copy = try XCTUnwrap(menu.items.first {
@@ -147,12 +154,11 @@ final class CopyImageTests: XCTestCase {
                        "while the descriptor still knows the source geometry")
 
         let started = Date()
-        XCTAssertTrue(viewer.copyImageToPasteboard())
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
         let copyCost = Date().timeIntervalSince(started)
         XCTAssertLessThan(copyCost, 0.25,
                           "copy must return without decoding anything (took \(copyCost) s)")
 
-        let pasteboard = NSPasteboard.general
         XCTAssertTrue(Set(pasteboard.types ?? []).contains(.fileURL),
                       "the original file is offered, so a consumer that wants it gets it")
         let data = try XCTUnwrap(pasteboard.data(forType: .tiff))
@@ -199,8 +205,8 @@ final class CopyImageTests: XCTestCase {
 
         let (controller, viewer) = try makeViewer(first)
         defer { controller.close() }
-        XCTAssertTrue(viewer.copyImageToPasteboard())
-        let firstText = try XCTUnwrap(NSPasteboard.general.string(forType: .fileURL))
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
+        let firstText = try XCTUnwrap(pasteboard.string(forType: .fileURL))
 
         viewer.open(url: second)
         let deadline = Date().addingTimeInterval(10)
@@ -208,13 +214,13 @@ final class CopyImageTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        XCTAssertTrue(viewer.copyImageToPasteboard())
-        let secondText = try XCTUnwrap(NSPasteboard.general.string(forType: .fileURL))
+        XCTAssertTrue(viewer.copyImageToPasteboard(to: pasteboard))
+        let secondText = try XCTUnwrap(pasteboard.string(forType: .fileURL))
 
         XCTAssertNotEqual(firstText, secondText, "the second copy replaced the first")
         XCTAssertEqual(URL(string: secondText)?.standardizedFileURL.path,
                        second.standardizedFileURL.path)
-        let data = try XCTUnwrap(NSPasteboard.general.data(forType: .tiff))
+        let data = try XCTUnwrap(pasteboard.data(forType: .tiff))
         let rep = try XCTUnwrap(NSBitmapImageRep(data: data))
         XCTAssertEqual(rep.pixelsWide, viewer.viewerState.currentImage?.width,
                        "and its pixels are the second image's")

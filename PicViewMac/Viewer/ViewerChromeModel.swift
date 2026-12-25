@@ -316,6 +316,7 @@ public struct ViewerChromeModel: Sendable {
     /// a pointer-driven surface any more.
     private var lastPointerActivity: TimeInterval = 0
     private var lastMinimapActivity: TimeInterval = 0
+    private var minimapEngaged = false
 
     public init() {}
 
@@ -342,6 +343,15 @@ public struct ViewerChromeModel: Sendable {
         lastPointerActivity = time
     }
 
+    /// A stationary pointer or a held mouse button keeps the navigator usable.
+    /// The idle interval starts when the user leaves or releases outside it.
+    mutating func setMinimapEngaged(_ active: Bool, at time: TimeInterval) {
+        let engaged = active && isZoomedIn && !hideMinimap && !immersive
+        guard minimapEngaged != engaged else { return }
+        minimapEngaged = engaged
+        lastMinimapActivity = time
+    }
+
     public mutating func zoomActivity(at time: TimeInterval) {
         lastMinimapActivity = time
         lastPointerActivity = time
@@ -356,12 +366,20 @@ public struct ViewerChromeModel: Sendable {
         titlebar.setBlocked(.fullScreen, value, at: time)
         // Immersive suppresses the drawer's *appearance* without forgetting the user's choice, so
         // leaving immersive mode restores exactly the state they left.
-        if value { minimapVisible = false }
+        if value {
+            minimapVisible = false
+            minimapEngaged = false
+        }
     }
 
     public mutating func setZoomedIn(_ value: Bool, at time: TimeInterval) {
         isZoomedIn = value
-        if value { lastMinimapActivity = time } else { minimapVisible = false }
+        if value {
+            lastMinimapActivity = time
+        } else {
+            minimapVisible = false
+            minimapEngaged = false
+        }
     }
 
     // MARK: - Evaluation
@@ -372,10 +390,11 @@ public struct ViewerChromeModel: Sendable {
     public mutating func update(at time: TimeInterval) -> Bool {
         let before = snapshot
 
-        if isZoomedIn && !hideMinimap {
-            minimapVisible = time - lastMinimapActivity <= timing.minimapIdleFadeDelay
+        if isZoomedIn && !hideMinimap && !immersive {
+            minimapVisible = minimapEngaged || time - lastMinimapActivity <= timing.minimapIdleFadeDelay
         } else {
             minimapVisible = false
+            minimapEngaged = false
         }
 
         toolDock.update(at: time)

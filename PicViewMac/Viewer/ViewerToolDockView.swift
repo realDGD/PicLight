@@ -377,6 +377,8 @@ public final class ViewerToolDockView: MaterialHostView {
 /// centre, so layout never reflows: no frame, position or anchor point moves, and
 /// the canvas keeps exactly the geometry it had while the dock was off screen.
 final class DockButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     static let hoverDuration: TimeInterval = 0.12
     /// How long the press dip takes, and how long it takes to come back.
     static let pressDuration: TimeInterval = 0.06
@@ -567,7 +569,7 @@ final class DockButton: NSButton {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
         let area = NSTrackingArea(rect: bounds,
-                                  options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         trackingArea = area

@@ -11,7 +11,8 @@ public final class FileOpenCoordinator {
 
     public init() {}
 
-    public func open(urls: [URL], behavior: OpenBehavior? = nil) {
+    public func open(urls: [URL], behavior: OpenBehavior? = nil,
+                     handler: ((URL, OpenBehavior) -> Void)? = nil) {
         let resolved = behavior ?? behaviorProvider()
         let supported = urls.filter { SupportedImageTypes.isCandidate($0) }
         guard !supported.isEmpty else { return }
@@ -19,7 +20,7 @@ public final class FileOpenCoordinator {
             // The first file honors the configured behavior; additional files from
             // one drop always get their own window so nothing is silently dropped.
             let effective: OpenBehavior = offset == 0 ? resolved : .newWindow
-            openHandler?(url, effective)
+            (handler ?? openHandler)?(url, effective)
         }
     }
 

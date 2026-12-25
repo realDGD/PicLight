@@ -7,6 +7,8 @@ public struct FolderItem: Identifiable, Hashable, Sendable {
     public let byteSize: Int64?
     public let creationDate: Date?
     public let modificationDate: Date?
+    var dateAdded: Date?
+    var kind: String?
     /// Filled lazily, only when dimension sorting is requested.
     public var pixelSize: CGSize?
 
@@ -33,6 +35,8 @@ public enum ImageSortKey: String, CaseIterable, Sendable, Codable {
     case creationDate
     case fileSize
     case dimensions
+    case dateAdded
+    case kind
 
     public var localizedName: String {
         switch self {
@@ -41,6 +45,8 @@ public enum ImageSortKey: String, CaseIterable, Sendable, Codable {
         case .modificationDate: return "修改时间"
         case .creationDate: return "创建时间"
         case .fileSize: return "文件大小"
+        case .dateAdded: return "添加时间"
+        case .kind: return "种类"
         case .dimensions: return "图像尺寸"
         }
     }
@@ -60,6 +66,25 @@ public enum SortDirection: String, CaseIterable, Sendable, Codable {
 }
 
 public enum ImageSort {
+    static func sortedInBackground(_ items: [FolderItem], by key: ImageSortKey,
+                                   direction: SortDirection) async -> [FolderItem] {
+        await Task.detached(priority: .userInitiated) {
+            // Only pay for Finder-specific metadata when that column is in use.
+            var working = items
+            if key == .dateAdded || key == .kind {
+                for i in working.indices {
+                    let url = working[i].url
+                    if key == .dateAdded, working[i].dateAdded == nil {
+                        working[i].dateAdded = try? url.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate
+                    } else if key == .kind, working[i].kind == nil {
+                        working[i].kind = try? url.resourceValues(forKeys: [.localizedTypeDescriptionKey]).localizedTypeDescription
+                    }
+                }
+            }
+            return sort(working, by: key, direction: direction)
+        }.value
+    }
+
     /// Natural comparison so `2.jpg` precedes `10.jpg`, with the URL as a stable
     /// tie-breaker for equal keys.
     public static func sort(_ items: [FolderItem], by key: ImageSortKey,
@@ -88,6 +113,10 @@ public enum ImageSort {
             return compare(lhs.creationDate, rhs.creationDate)
         case .fileSize:
             return compare(lhs.byteSize, rhs.byteSize)
+        case .dateAdded:
+            return compare(lhs.dateAdded, rhs.dateAdded)
+        case .kind:
+            return (lhs.kind ?? "").localizedStandardCompare(rhs.kind ?? "")
         case .dimensions:
             let lhsPixels = lhs.pixelSize.map { $0.width * $0.height } ?? -1
             let rhsPixels = rhs.pixelSize.map { $0.width * $0.height } ?? -1

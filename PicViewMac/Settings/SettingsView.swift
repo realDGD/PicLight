@@ -713,14 +713,7 @@ final class SettingsViewController: NSViewController, NSTokenFieldDelegate, NSTa
         return cell
     }
     private func shortcutDisplay(_ command: ViewerCommand) -> String {
-        switch command {
-        case .open: return "⌘O"
-        case .close: return "⌘W"
-        case .settings: return "⌘,"
-        case .copyImage: return "⌘C"
-        case .toggleFullScreen: return "⌃⌘F"
-        default: return shortcuts.shortcut(for: command)?.displayString ?? "未设置"
-        }
+        (command.fixedShortcut ?? shortcuts.shortcut(for: command))?.displayString ?? "未设置"
     }
 
     // MARK: - 关于
@@ -883,8 +876,11 @@ final class SettingsViewController: NSViewController, NSTokenFieldDelegate, NSTa
                 self.conflictLabel.stringValue = "\(shortcut.displayString) 已被“\(conflict.localizedTitle)”占用，未修改。"
                 return
             }
+            guard self.shortcuts.setShortcut(shortcut, for: command) else {
+                self.conflictLabel.stringValue = "该快捷键已由系统菜单使用，未修改。"
+                return
+            }
             self.conflictLabel.stringValue = ""
-            self.shortcuts.setShortcut(shortcut, for: command)
             sender.title = shortcut?.displayString ?? "未设置"
         }
         alert.accessoryView = field

@@ -205,7 +205,8 @@ final class LargeFolderStressTests: XCTestCase {
         XCTAssertFalse(requests.isEmpty, "the current image must be decoded")
         XCTAssertLessThanOrEqual(requests.count, 4,
                                  "only current + adjacent neighbours may be decoded, got \(requests)")
-        XCTAssertTrue(requests.contains("img-1500.png"))
+        XCTAssertEqual(requests.filter { $0 == "img-1500.png" }.count, 1,
+                       "publishing the final list must not restart the first decode")
         print("METRIC decode requests for a 2000-file folder: \(requests.count) (\(requests.joined(separator: ", ")))")
     }
 
@@ -233,7 +234,9 @@ final class LargeFolderStressTests: XCTestCase {
         let directory = try makeLargeFolder(count: 500)
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let decoder = CountingDecoder(delay: 0.01)
+        // These four-byte placeholders model stills. An animated descriptor would start
+        // the real frame buffer and ask ImageIO to open each incomplete PNG.
+        let decoder = CountingDecoder(delay: 0.01, document: .still)
         let controller = ViewerViewController(decoder: decoder)
         _ = controller.view
         controller.open(url: directory.appendingPathComponent("img-0.png"))

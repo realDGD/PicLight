@@ -84,8 +84,8 @@ final class FolderBrowserViewController {
             host.galleryLayoutKind = kind
             self.view.gallery.setLayoutKind(kind)
             self.view.update(layout: kind, thumbnailSize: host.galleryThumbnailSize,
-                             sortKey: AppSettings.shared.sortKey,
-                             sortDirection: AppSettings.shared.sortDirection,
+                             sortKey: host.session.sortKey,
+                             sortDirection: host.session.sortDirection,
                              folderName: host.session.directory?.lastPathComponent,
                              position: host.session.positionDescription)
             self.requestVisibleThumbnails()
@@ -105,20 +105,9 @@ final class FolderBrowserViewController {
             self.view.gallery.setRetentionPaused(false)
             self.scheduleThumbnailResolution(for: size)
         }
-        view.onSortKeyChanged = { [weak self] key in
-            guard let self, let host = self.host else { return }
-            // The one sort order, shared with the image viewer: writing it here is what makes the
-            // gallery's order and the viewer's next/previous order the same order.
-            AppSettings.shared.sortKey = key
-            host.session.resortSharedOrder()
-            self.reloadFromSession()
-        }
-        view.onSortDirectionChanged = { [weak self] direction in
-            guard let self, let host = self.host else { return }
-            AppSettings.shared.sortDirection = direction
-            host.session.resortSharedOrder()
-            self.reloadFromSession()
-        }
+        // A Finder-ordered session keeps adjustments local to this folder.
+        view.onSortKeyChanged = { [weak self] in self?.host?.session.changeSort(key: $0) }
+        view.onSortDirectionChanged = { [weak self] in self?.host?.session.changeSort(direction: $0) }
         view.onFolderChosen = { [weak self] url in
             self?.host?.openFolder(url)
         }
@@ -204,8 +193,8 @@ final class FolderBrowserViewController {
         }
         noteMissingDimensions(items)
         view.update(layout: host.galleryLayoutKind, thumbnailSize: host.galleryThumbnailSize,
-                    sortKey: AppSettings.shared.sortKey,
-                    sortDirection: AppSettings.shared.sortDirection,
+                    sortKey: host.session.sortKey,
+                    sortDirection: host.session.sortDirection,
                     folderName: host.session.directory?.lastPathComponent,
                     position: host.session.positionDescription)
         view.gallery.rebuild(items: items, aspects: aspects,
@@ -234,12 +223,6 @@ final class FolderBrowserViewController {
     /// The URL list the in-flight requests belong to, so a re-published identical list keeps them.
     private var lastRequestedURLs: [URL] = []
 
-    /// A user-driven sort: the list order changed, and whatever is current should be brought back
-    /// into sight because the user asked for the re-order.
-    private func reloadFromSession() {
-        reload(.userReorder)
-    }
-
     /// The session's current item moved from outside the gallery — a keyboard next/previous, a
     /// delete, a rescan. The gallery's highlight and the toolbar's position follow, because there is
     /// one index and two views of it.
@@ -251,8 +234,8 @@ final class FolderBrowserViewController {
         view.gallery.setCurrentIndex(host.session.currentIndex,
                                      visibility: reveal ? .revealCurrent : .preserveViewport)
         view.update(layout: host.galleryLayoutKind, thumbnailSize: host.galleryThumbnailSize,
-                    sortKey: AppSettings.shared.sortKey,
-                    sortDirection: AppSettings.shared.sortDirection,
+                    sortKey: host.session.sortKey,
+                    sortDirection: host.session.sortDirection,
                     folderName: host.session.directory?.lastPathComponent,
                     position: host.session.positionDescription)
     }
@@ -326,9 +309,13 @@ final class FolderBrowserViewController {
                 // "图像尺寸" is a question about the sizes that were just read, so the order has to be
                 // recomputed from them: the sort that was chosen while the probe was still running
                 // had nothing to sort by and left the list in filename order forever.
-                if AppSettings.shared.sortKey == .dimensions {
-                    updated = ImageSort.sort(updated, by: .dimensions,
-                                             direction: AppSettings.shared.sortDirection)
+                if host.session.sortKey == .dimensions {
+                    let revision = host.session.itemsRevision
+                    let direction = host.session.sortDirection
+                    updated = await ImageSort.sortedInBackground(updated, by: .dimensions, direction: direction)
+                    guard generation == self.browserGeneration, host.session.directory == folder,
+                          revision == host.session.itemsRevision, host.session.sortKey == .dimensions,
+                          direction == host.session.sortDirection else { return }
                 }
                 // Publishing is what reloads the browser: the session's list event reaches the
                 // grid (when it is on screen), so a second reload here would rebuild the same list
@@ -361,8 +348,8 @@ final class FolderBrowserViewController {
         // A click lands on a cell that is on screen by definition: no scroll.
         view.gallery.setCurrentIndex(index, visibility: .preserveViewport)
         view.update(layout: host.galleryLayoutKind, thumbnailSize: host.galleryThumbnailSize,
-                    sortKey: AppSettings.shared.sortKey,
-                    sortDirection: AppSettings.shared.sortDirection,
+                    sortKey: host.session.sortKey,
+                    sortDirection: host.session.sortDirection,
                     folderName: host.session.directory?.lastPathComponent,
                     position: host.session.positionDescription)
     }

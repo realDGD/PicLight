@@ -114,7 +114,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValid
         // Same reason as at launch: an open from Finder has to bring the window forward, or the
         // chrome appears in the inactive material and changes under the user's eyes.
         NSApp.activate()
-        environment.fileOpener.open(urls: urls)
+        environment.fileOpener.open(urls: urls) { [weak self] url, behavior in
+            self?.environment.open(url: url, behavior: behavior, inheritFinderOrder: true)
+        }
     }
 
     @objc public func openDocument(_ sender: Any?) {

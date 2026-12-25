@@ -9,6 +9,8 @@ import Metal
 /// bounded proxy is smaller than the source it represents, so `bitmap.width/height`
 /// must not leak into Fit, pan clamping, rotation or the navigator.
 public final class ImageCanvasView: NSView {
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     public var renderImage: RenderImage? {
         didSet {
             guard renderImage != oldValue else { return }
@@ -196,6 +198,12 @@ public final class ImageCanvasView: NSView {
     /// Logical source size of the image being shown. Zero when nothing is loaded.
     public var imagePixelSize: CGSize { renderImage?.sourcePixelSize ?? .zero }
 
+    /// Fit uses the displayed axes. Pan, clamping and rendering take the original
+    /// source size because they already apply the viewport transform internally.
+    var displayedPixelSize: CGSize {
+        ViewportState.displayedPixelSize(imagePixelSize, quarterTurns: viewport.normalizedQuarterTurns)
+    }
+
     /// Recomputes the fit scale for the current geometry.
     ///
     /// Fit is *sticky*: a picture that was filling the window keeps filling it when the window (or the
@@ -210,7 +218,7 @@ public final class ImageCanvasView: NSView {
         GestureTrace.note("canvas.refit wasAtFit=\(viewport.isAtFit) before=\(viewport.zoomScale)")
         var updated = viewport
         let wasAtFit = viewport.isAtFit
-        updated.fitScale = ViewportState.fitScale(imagePixels: imagePixelSize, viewPoints: bounds.size)
+        updated.fitScale = ViewportState.fitScale(imagePixels: displayedPixelSize, viewPoints: bounds.size)
         if wasAtFit { updated.zoomScale = updated.fitScale }
         updated.clampCenter(imagePixels: imagePixelSize, viewPoints: bounds.size, backingScale: backingScale)
         viewport = updated
@@ -230,7 +238,7 @@ public final class ImageCanvasView: NSView {
     public func setZoomToFit() {
         guard renderImage != nil else { return }
         var updated = viewport
-        updated.fitScale = ViewportState.fitScale(imagePixels: imagePixelSize, viewPoints: bounds.size)
+        updated.fitScale = ViewportState.fitScale(imagePixels: displayedPixelSize, viewPoints: bounds.size)
         updated.zoomScale = updated.fitScale
         updated.normalizedCenter = CGPoint(x: 0.5, y: 0.5)
         viewport = updated
@@ -240,8 +248,8 @@ public final class ImageCanvasView: NSView {
     public func setZoomToFitWidth() {
         guard renderImage != nil else { return }
         var updated = viewport
-        updated.fitScale = ViewportState.fitScale(imagePixels: imagePixelSize, viewPoints: bounds.size)
-        updated.zoomScale = ViewportState.fitWidthScale(imagePixels: imagePixelSize,
+        updated.fitScale = ViewportState.fitScale(imagePixels: displayedPixelSize, viewPoints: bounds.size)
+        updated.zoomScale = ViewportState.fitWidthScale(imagePixels: displayedPixelSize,
                                                        viewPoints: bounds.size)
         updated.normalizedCenter = CGPoint(x: 0.5, y: 0.5)
         viewport = updated
@@ -259,7 +267,7 @@ public final class ImageCanvasView: NSView {
     public func toggleFitAndDoubleFit() {
         guard renderImage != nil else { return }
         var updated = viewport
-        let fit = ViewportState.fitScale(imagePixels: imagePixelSize, viewPoints: bounds.size)
+        let fit = ViewportState.fitScale(imagePixels: displayedPixelSize, viewPoints: bounds.size)
         if updated.isAtFit {
             updated.fitScale = fit
             updated.zoomScale = ViewportState.doubleFitScale(fit: fit)
@@ -297,6 +305,7 @@ public final class ImageCanvasView: NSView {
         updated.fitScale = ViewportState.fitScale(
             imagePixels: ViewportState.displayedPixelSize(source, quarterTurns: updated.normalizedQuarterTurns),
             viewPoints: bounds.size)
+        if viewport.isAtFit { updated.zoomScale = updated.fitScale }
         updated.clampCenter(imagePixels: source, viewPoints: bounds.size, backingScale: backingScale)
         viewport = updated
     }
@@ -386,12 +395,15 @@ public final class ImageCanvasView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         let deltaX = event.scrollingDeltaX
         let deltaY = event.scrollingDeltaY
-        let origin = Self.gestureOrigin(preciseDeltas: event.hasPreciseScrollingDeltas,
-                                        phase: event.phase,
-                                        momentumPhase: event.momentumPhase)
-        // Fingers may navigate; coasting momentum may only finish moving the image.
-        let isMomentum = origin == .trackpadMomentum
-        let isTrackpad = origin != .mouseWheel
+        let isMomentum = !event.momentumPhase.isEmpty
+        // Phase boundaries can have zero deltas or arrive on a different axis.
+        // Phase-less wheels send one independent step per event.
+        if !isMomentum && (event.phase.isEmpty || event.phase.contains(.began)) {
+            router.beginGesture()
+        }
+        defer {
+            if event.phase.contains(.ended) || event.phase.contains(.cancelled) { router.endGesture() }
+        }
 
         // A clearly horizontal gesture pans, or reaches the edge and switches; the
         // vertical axis keeps the configured wheel behaviour in every state, so
@@ -406,7 +418,6 @@ public final class ImageCanvasView: NSView {
                                         isMouseWheel: true))
                 return
             }
-            if !isMomentum, event.phase == .began || event.phase == .mayBegin { router.beginGesture() }
             let intent = router.routeSwipe(
                 deltaX: deltaX, deltaY: deltaY, viewWidth: bounds.width,
                 isZoomedIn: viewport.isZoomedIn,
@@ -414,10 +425,10 @@ public final class ImageCanvasView: NSView {
                 canSwitch: !isMomentum
             )
             apply(intent)
-            if !isMomentum, event.phase == .ended || event.phase == .cancelled { router.endGesture() }
             return
         }
 
+        if isMomentum && router.wheelMode == .navigate { return }
         let intent = router.routeWheel(
             deltaY: deltaY, deltaX: deltaX, anchor: point,
             modifierZoomOut: event.modifierFlags.contains(.option),

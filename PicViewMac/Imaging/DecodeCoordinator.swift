@@ -63,6 +63,7 @@ public actor DecodeCoordinator {
         onEvent: @escaping @Sendable (DecodeEvent) -> Void
     ) async -> Task<Void, Never> {
         currentTask?.cancel()
+        currentTask = nil
         let token = nextGeneration()
         let decoder = self.decoder
         let cache = self.cache
@@ -87,11 +88,13 @@ public actor DecodeCoordinator {
 
         if let cached = cache.head(for: lookupKey) {
             onEvent(.head(cached))
-            await schedulePreload(previous: previous, next: next, direction: direction, target: target)
+            await schedulePreload(generation: token, previous: previous, next: next, direction: direction, target: target)
             return Task {}
         }
 
         let task = Task(priority: .userInitiated) {
+            defer { if self.isCurrent(token) { self.currentTask = nil } }
+            guard !Task.isCancelled, self.isCurrent(token) else { return }
             do {
                 let head = try await decoder.decodeFirstDisplayableFrame(url, target: target)
                 guard !Task.isCancelled, self.isCurrent(token),
@@ -123,7 +126,7 @@ public actor DecodeCoordinator {
             }
         }
         currentTask = task
-        await schedulePreload(previous: previous, next: next, direction: direction, target: target)
+        await schedulePreload(generation: token, previous: previous, next: next, direction: direction, target: target)
         return task
     }
 
@@ -141,8 +144,9 @@ public actor DecodeCoordinator {
         return ordered.compactMap { $0 }
     }
 
-    private func schedulePreload(previous: URL?, next: URL?, direction: NavigationDirection,
+    private func schedulePreload(generation request: Int, previous: URL?, next: URL?, direction: NavigationDirection,
                                  target: DecodeTarget) async {
+        guard isCurrent(request) else { return }
         let wanted = Set(Self.preloadOrder(previous: previous, next: next, direction: direction)
             .map(\.path))
         // Neighbours that are no longer wanted are cancelled immediately, so
@@ -161,7 +165,9 @@ public actor DecodeCoordinator {
             // after `Task.cancel()`), so the only safe way to avoid it is not to
             // begin it.
             let longEdge = await probe.longEdge(of: url)
-            guard !OversizedPolicy.isOversized(sourceLongEdge: longEdge) else { continue }
+            guard isCurrent(request) else { return }
+            guard preloadTasks[url.path] == nil,
+                  !OversizedPolicy.isOversized(sourceLongEdge: longEdge) else { continue }
             let level = DecodeBudget.level(sourceLongEdge: longEdge, budget: target.maxPixelSize)
             let version = SourceFileIdentity.read(at: url).versionToken
             let key = DecodeCacheKey(url: url, version: version, pageIndex: target.pageIndex,
@@ -186,8 +192,9 @@ public actor DecodeCoordinator {
                 preloadTokens[url.path] = nil
             }
         }
-        guard let head = try? await decoder.decodeFirstDisplayableFrame(url, target: target) else { return }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, preloadTokens[url.path] == token,
+              let head = try? await decoder.decodeFirstDisplayableFrame(url, target: target) else { return }
+        guard !Task.isCancelled, SourceFileIdentity.read(at: url).versionToken == version else { return }
         // Store under the level that was produced, so an exact-level lookup by the
         // later navigation hits. The version is the one the preload was started for, so a file
         // replaced while it ran is not stored as if it were the new one.
@@ -196,7 +203,10 @@ public actor DecodeCoordinator {
     }
 
     public func cancelAll() {
+        // A suspended header probe has no task handle yet.
+        generation += 1
         currentTask?.cancel()
+        currentTask = nil
         for task in preloadTasks.values { task.cancel() }
         preloadTasks.removeAll()
         preloadTokens.removeAll()

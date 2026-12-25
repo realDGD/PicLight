@@ -47,9 +47,24 @@ final class SourcePolicyTests: XCTestCase {
 
     // MARK: - Native tabs
 
+    private static func nativeTabUsages(in sources: [(name: String, text: String)]) -> [String] {
+        // NSAccessibility.Role.tabGroup describes a control, independent of NSWindow.tabGroup.
+        // Remove only the role call, so even another use on the same line is checked.
+        let windowCode = sources.map { source in
+            (source.name, source.text.replacingOccurrences(of: "setAccessibilityRole(.tabGroup)", with: ""))
+        }
+        return lines(in: windowCode, containing: ["addTabbedWindow", "tabGroup", "tabbedWindows"])
+    }
+
+    func testNativeTabPolicyDistinguishesControlRolesFromWindows() {
+        let role = "control.setAccessibilityRole(.tabGroup)"
+        XCTAssertTrue(Self.nativeTabUsages(in: [("Control.swift", role)]).isEmpty)
+        let code = "\(role); _ = window.tabGroup\nwindow.addTabbedWindow(other, ordered: .above)\n_ = window.tabbedWindows"
+        XCTAssertEqual(Self.nativeTabUsages(in: [("Window.swift", code)]).count, 3)
+    }
+
     func testProductionCodeNeverUsesNativeWindowTabs() throws {
-        let sources = try Self.productionSources()
-        let hits = Self.lines(in: sources, containing: ["addTabbedWindow", "tabGroup", "tabbedWindows"])
+        let hits = Self.nativeTabUsages(in: try Self.productionSources())
         XCTAssertTrue(hits.isEmpty,
                       "native window tabs are forbidden, found:\n\(hits.joined(separator: "\n"))")
     }

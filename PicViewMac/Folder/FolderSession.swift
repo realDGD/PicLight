@@ -36,9 +36,29 @@ public enum FolderChangeReason: Sendable {
 /// without changing the current file's identity.
 @MainActor
 public final class FolderSession {
-    public private(set) var items: [FolderItem] = []
+    public private(set) var items: [FolderItem] = [] {
+        didSet { itemsRevision &+= 1 }
+    }
+    private(set) var itemsRevision = 0
     public private(set) var currentIndex: Int?
     public private(set) var directory: URL?
+    var finderOrder: FinderOrder?
+    var sortKey: ImageSortKey { finderOrder?.key ?? AppSettings.shared.sortKey }
+    var sortDirection: SortDirection { finderOrder?.direction ?? AppSettings.shared.sortDirection }
+    var onLocalSortChanged: (() -> Void)?
+
+    func changeSort(key: ImageSortKey? = nil, direction: SortDirection? = nil) {
+        if var order = finderOrder {
+            order.key = key ?? order.key
+            order.direction = direction ?? order.direction
+            finderOrder = order
+            onLocalSortChanged?()
+        } else if let key {
+            AppSettings.shared.sortKey = key
+        } else if let direction {
+            AppSettings.shared.sortDirection = direction
+        }
+    }
     /// The reason behind the most recent publication. See `FolderChangeReason`.
     public private(set) var lastChangeReason: FolderChangeReason = .navigation
 
@@ -136,14 +156,9 @@ public final class FolderSession {
         }
     }
 
-    /// Re-applies the *shared* sort order to the items.
-    ///
-    /// There is one sort order for the whole app — `AppSettings.sortKey` / `sortDirection` — and
-    /// both modes read it. This exists so the gallery can ask for the list to be re-ordered after
-    /// the user changes it, without the session holding a second copy of the preference.
+    /// Reapply the order shared by the viewer and its gallery.
     public func resortSharedOrder() {
-        let settings = AppSettings.shared
-        let sorted = ImageSort.sort(items, by: settings.sortKey, direction: settings.sortDirection)
+        let sorted = ImageSort.sort(items, by: sortKey, direction: sortDirection)
         lastChangeReason = .sort
         guard sorted.map(\.id) != items.map(\.id) else { return }
         setItems(sorted, reason: .sort)
@@ -231,6 +246,7 @@ public final class FolderSession {
     }
 
     public func setDirectory(_ url: URL) {
+        if directory != url { finderOrder = nil }
         directory = url
     }
 

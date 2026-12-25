@@ -120,6 +120,41 @@ final class ShortcutStoreTests: XCTestCase {
         XCTAssertFalse(ViewerCommand.rotateClockwise.isFixedSystemShortcut)
     }
 
+    func testMenuAndRecorderAgreeOnFixedAndReservedKeys() throws {
+        let saved = NSApp.windowsMenu
+        defer { NSApp.windowsMenu = saved }
+        let menu = MainMenuBuilder.build(appName: "PicLight", shortcutStore: store)
+        let entries = menu.items.flatMap { $0.submenu?.items ?? [] }
+        let keys = entries.filter { !$0.keyEquivalent.isEmpty }.map {
+            ShortcutDefinition(key: $0.keyEquivalent, modifiers: .init(eventFlags: $0.keyEquivalentModifierMask))
+        }
+        XCTAssertEqual(Set(keys).count, keys.count)
+        for command in ViewerCommand.allCases where command.isFixedSystemShortcut {
+            let shortcut = try XCTUnwrap(command.fixedShortcut)
+            XCTAssertTrue(keys.contains(shortcut), command.rawValue)
+            XCTAssertFalse(store.setShortcut(shortcut, for: .randomImage))
+            XCTAssertFalse(store.setShortcut(nil, for: command))
+        }
+        for shortcut: ShortcutDefinition in [.quit, .minimize, .hide, .openInNewWindow] {
+            XCTAssertTrue(keys.contains(shortcut))
+            XCTAssertFalse(store.setShortcut(shortcut, for: .randomImage))
+        }
+        XCTAssertEqual(store.shortcut(for: .toggleMirror)?.displayString, "⌃⌘M")
+        XCTAssertEqual(ViewerCommand.toggleFullScreen.fixedShortcut?.displayString, "⌃⌘F")
+    }
+
+    func testLegacyMirrorMigrationRespectsCustomBindings() throws {
+        var stored = [ViewerCommand.toggleMirror.rawValue: ShortcutDefinition.minimize]
+        defaults.set(try JSONEncoder().encode(stored), forKey: "customShortcuts")
+        let replacement = try XCTUnwrap(ShortcutStore.defaultBindings[.toggleMirror])
+        XCTAssertEqual(ShortcutStore(defaults: defaults).shortcut(for: .toggleMirror), replacement)
+        stored[ViewerCommand.randomImage.rawValue] = replacement
+        defaults.set(try JSONEncoder().encode(stored), forKey: "customShortcuts")
+        let reloaded = ShortcutStore(defaults: defaults)
+        XCTAssertEqual(reloaded.shortcut(for: .randomImage), replacement)
+        XCTAssertNil(reloaded.shortcut(for: .toggleMirror))
+    }
+
     func testConflictingShortcutIsRejectedAndNothingChanges() {
         let taken = ShortcutDefinition(key: "r", modifiers: [.command])
         XCTAssertEqual(store.conflictingCommand(for: taken, excluding: .toggleMirror), .rotateClockwise)

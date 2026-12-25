@@ -120,7 +120,7 @@ final class ViewerRootTrackingTests: XCTestCase {
         XCTAssertEqual(boundaries.count, 1, "the enclosing frame must retain the whole-window boundary")
         let boundary = try XCTUnwrap(boundaries.first)
         XCTAssertTrue(boundary.options.contains(.mouseEnteredAndExited))
-        XCTAssertTrue(boundary.options.contains(.activeInKeyWindow))
+        XCTAssertTrue(boundary.options.contains(.activeAlways))
         XCTAssertTrue(boundary.options.contains(.inVisibleRect))
         XCTAssertFalse(boundary.options.contains(.mouseMoved), "the frame only owns boundary events")
         let owner = try XCTUnwrap(boundary.owner as? NSResponder)

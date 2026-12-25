@@ -76,10 +76,16 @@ public enum ViewerCommand: String, CaseIterable, Codable, Sendable {
     }
 
     /// Commands that stay on the standard system shortcut and are not customizable.
-    public var isFixedSystemShortcut: Bool {
+    public var isFixedSystemShortcut: Bool { fixedShortcut != nil }
+
+    var fixedShortcut: ShortcutDefinition? {
         switch self {
-        case .open, .close, .settings, .toggleFullScreen, .copyImage: return true
-        default: return false
+        case .open: return ShortcutDefinition(key: "o", modifiers: [.command])
+        case .close: return ShortcutDefinition(key: "w", modifiers: [.command])
+        case .settings: return ShortcutDefinition(key: ",", modifiers: [.command])
+        case .copyImage: return ShortcutDefinition(key: "c", modifiers: [.command])
+        case .toggleFullScreen: return ShortcutDefinition(key: "f", modifiers: [.control, .command])
+        default: return nil
         }
     }
 }

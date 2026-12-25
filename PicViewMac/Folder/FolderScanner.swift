@@ -30,22 +30,39 @@ public struct FolderScanner: Sendable, FolderDirectoryScanning {
 
     static func scanSynchronously(directory: URL, excludingExtensions: Set<String> = [],
                                   includingURL: URL? = nil) throws -> [FolderItem] {
-        let contents = try FileManager.default.contentsOfDirectory(
+        var contents = try FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: resourceKeys,
             options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
         )
+        // Directory enumeration can expand /var to /private/var. Keep one spelling for
+        // every cell and the early decode, even if a different file is opened next.
+        let alignParent = contents.first.map { $0.deletingLastPathComponent().path != directory.path } ?? false
+        // Read fresh attributes: a URL from a previous scan may cache a removed file.
+        var requested: URL?
+        if let file = includingURL, SupportedImageTypes.isCandidate(file),
+           file.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path {
+            let fresh = URL(fileURLWithPath: file.path)
+            if let values = try? fresh.resourceValues(forKeys: [.isRegularFileKey, .nameKey]),
+               values.isRegularFile == true {
+                requested = directory.appendingPathComponent(values.name ?? file.lastPathComponent)
+                if let requested, !contents.contains(where: { $0.lastPathComponent == requested.lastPathComponent }) {
+                    // Ordinary browsing skips hidden entries. An explicit open includes just this one.
+                    contents.append(requested)
+                }
+            }
+        }
         var items: [FolderItem] = []
         items.reserveCapacity(contents.count)
         for url in contents where SupportedImageTypes.isCandidate(url) {
-            if excludingExtensions.contains(url.pathExtension.lowercased()),
-               url.lastPathComponent != includingURL?.lastPathComponent { continue }
+            let explicit = url.lastPathComponent == requested?.lastPathComponent
+            if !explicit && excludingExtensions.contains(url.pathExtension.lowercased()) { continue }
             let values = try? url.resourceValues(forKeys: Set(resourceKeys))
             if values?.isDirectory == true || values?.isPackage == true { continue }
-            let identity = Self.identity(for: url)
+            let itemURL = alignParent ? directory.appendingPathComponent(url.lastPathComponent, isDirectory: false) : url
             items.append(FolderItem(
-                url: url,
-                id: identity,
+                url: itemURL,
+                id: Self.identity(for: itemURL),
                 byteSize: values?.fileSize.map(Int64.init),
                 creationDate: values?.creationDate,
                 modificationDate: values?.contentModificationDate
@@ -68,6 +85,7 @@ public struct FolderScanner: Sendable, FolderDirectoryScanning {
     public static func fillDimensions(_ items: [FolderItem]) async -> [FolderItem] {
         await Task.detached(priority: .utility) {
             items.map { item in
+                guard item.pixelSize == nil else { return item }
                 var copy = item
                 copy.pixelSize = pixelSize(of: item.url)
                 return copy

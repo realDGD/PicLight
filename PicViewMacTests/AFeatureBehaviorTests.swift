@@ -132,6 +132,7 @@ final class AFeatureBehaviorTests: XCTestCase {
         defer { controller.close() }
         let viewer = controller.viewerViewController
         viewer.session.setItems([FolderItem(url: file)])
+        try await waitUntil { viewer.viewerState.currentImage != nil }
         viewer.perform(.moveToTrash)
         let sheet = try XCTUnwrap(controller.window?.attachedSheet)
         controller.window?.endSheet(sheet, returnCode: .alertSecondButtonReturn)
@@ -155,6 +156,7 @@ final class AFeatureBehaviorTests: XCTestCase {
         defer { controller.close() }
         let viewer = controller.viewerViewController
         viewer.session.setItems([FolderItem(url: file)])
+        try await waitUntil { viewer.viewerState.currentImage != nil }
         viewer.perform(.moveToTrash)
         let sheet = try XCTUnwrap(controller.window?.attachedSheet)
         let replacement = Data("new file contents".utf8)

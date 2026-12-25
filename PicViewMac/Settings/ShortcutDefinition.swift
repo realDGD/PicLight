@@ -2,6 +2,16 @@ import AppKit
 
 /// A single customizable shortcut: a character plus modifiers.
 public struct ShortcutDefinition: Codable, Hashable, Sendable {
+    static let quit = ShortcutDefinition(key: "q", modifiers: [.command])
+    static let hide = ShortcutDefinition(key: "h", modifiers: [.command])
+    static let minimize = ShortcutDefinition(key: "m", modifiers: [.command])
+    static let openInNewWindow = ShortcutDefinition(key: "o", modifiers: [.shift, .command])
+
+    var isReserved: Bool {
+        [.quit, .hide, .minimize, .openInNewWindow].contains(self)
+            || ViewerCommand.allCases.contains { $0.fixedShortcut == self }
+    }
+
     public var key: String
     public var modifiers: ModifierSet
 
@@ -121,7 +131,7 @@ public final class ShortcutStore {
         .zoomDoubleFit: ShortcutDefinition(key: "2", modifiers: [.command]),
         .rotateClockwise: ShortcutDefinition(key: "r", modifiers: [.command]),
         .rotateCounterClockwise: ShortcutDefinition(key: "r", modifiers: [.command, .shift]),
-        .toggleMirror: ShortcutDefinition(key: "m", modifiers: [.command]),
+        .toggleMirror: ShortcutDefinition(key: "m", modifiers: [.control, .command]),
         .moveToTrash: ShortcutDefinition(key: "\u{7f}", modifiers: []),
         .moveToTrashWithoutConfirmation: ShortcutDefinition(key: "\u{7f}", modifiers: [.command]),
         .copyFilePath: ShortcutDefinition(key: "c", modifiers: [.command, .control]),
@@ -161,8 +171,8 @@ public final class ShortcutStore {
     /// Returns `false` and changes nothing when the shortcut is already taken.
     @discardableResult
     public func setShortcut(_ shortcut: ShortcutDefinition?, for command: ViewerCommand) -> Bool {
-        if let shortcut, let conflict = conflictingCommand(for: shortcut, excluding: command) {
-            _ = conflict
+        guard !command.isFixedSystemShortcut else { return false }
+        if let shortcut, shortcut.isReserved || conflictingCommand(for: shortcut, excluding: command) != nil {
             return false
         }
         bindings[command] = shortcut
@@ -172,7 +182,8 @@ public final class ShortcutStore {
 
     public func conflictingCommand(for shortcut: ShortcutDefinition,
                                    excluding command: ViewerCommand) -> ViewerCommand? {
-        bindings.first { $0.key != command && $0.value == shortcut }?.key
+        ViewerCommand.allCases.first { $0 != command && $0.fixedShortcut == shortcut }
+            ?? bindings.first { $0.key != command && $0.value == shortcut }?.key
     }
 
     public func command(matching event: NSEvent) -> ViewerCommand? {
@@ -196,13 +207,19 @@ public final class ShortcutStore {
             guard let command = ViewerCommand(rawValue: rawCommand) else { continue }
             if legacy, command == .moveToTrash,
                shortcut == Self.defaultBindings[.moveToTrashWithoutConfirmation] { continue }
-            guard !command.isFixedSystemShortcut else { continue }
+            guard !command.isFixedSystemShortcut, !shortcut.isReserved else { continue }
             if legacy {
                 for (other, binding) in bindings where other != command && binding == shortcut {
                     bindings.removeValue(forKey: other)
                 }
             }
             bindings[command] = shortcut
+        }
+        // Only migrate the old default. Missing keys in a snapshot were explicitly cleared.
+        if stored[ViewerCommand.toggleMirror.rawValue] == .minimize,
+           let replacement = Self.defaultBindings[.toggleMirror],
+           !bindings.values.contains(replacement) {
+            bindings[.toggleMirror] = replacement
         }
     }
 

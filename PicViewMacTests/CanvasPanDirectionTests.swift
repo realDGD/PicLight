@@ -53,8 +53,56 @@ final class CanvasPanDirectionTests: XCTestCase {
         cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         // …and a gesture phase, which is what actually tells the canvas this is a trackpad: a wheel's
         // events carry none.
-        cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(NSEvent.Phase.began.rawValue))
+        cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(CGScrollPhase.began.rawValue))
         return try XCTUnwrap(NSEvent(cgEvent: cg))
+    }
+
+    func testWheelNavigationResetsForEveryStep() throws {
+        let canvas = makeCanvas()
+        canvas.wheelMode = .navigate
+        canvas.swipeMode = .disabled
+        var moves = [Int]()
+        canvas.onNavigate = { moves.append($0) }
+        for delta: Int32 in [-1, -1, 1] {
+            canvas.scrollWheel(with: try scrollEvent(wheel1: delta, wheel2: 0))
+        }
+        XCTAssertEqual(moves, [1, 1, -1])
+    }
+
+    func testTrackpadNavigationIgnoresMomentumAndResetsAfterZeroDeltaEnd() throws {
+        let canvas = makeCanvas()
+        canvas.wheelMode = .navigate
+        var moves = [Int]()
+        canvas.onNavigate = { moves.append($0) }
+        func scroll(_ phase: CGScrollPhase, _ delta: Int32, momentum: Bool = false) throws {
+            let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                           wheel1: delta, wheel2: 0, wheel3: 0))
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            cg.setIntegerValueField(momentum ? .scrollWheelEventMomentumPhase : .scrollWheelEventScrollPhase,
+                                    value: Int64(phase.rawValue))
+            let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+            if momentum { XCTAssertEqual(event.momentumPhase, .changed) }
+            canvas.scrollWheel(with: event)
+        }
+        try scroll(.began, -20)
+        try scroll(.changed, -20)
+        try scroll(.ended, 0)
+        try scroll(.changed, -20, momentum: true)
+        try scroll(.began, 20)
+        XCTAssertEqual(moves, [1, -1])
+    }
+
+    func testFitUsesRotatedBoundsAndKeepsManualZoom() {
+        let canvas = makeCanvas()
+        canvas.setZoomToFit()
+        canvas.rotateClockwise()
+        XCTAssertEqual(canvas.viewport.zoomScale, 0.15, accuracy: 0.0001)
+        canvas.setZoomToFit()
+        XCTAssertEqual(canvas.viewport.zoomScale, 0.15, accuracy: 0.0001)
+        canvas.setZoomToFitWidth()
+        XCTAssertEqual(canvas.viewport.zoomScale, 0.4, accuracy: 0.0001)
+        canvas.rotateCounterClockwise()
+        XCTAssertEqual(canvas.viewport.zoomScale, 0.4, accuracy: 0.0001)
     }
 
     func testMouseDraggingUpAndDownFollowsThePointer() throws {

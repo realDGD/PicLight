@@ -39,6 +39,9 @@ public final class AppEnvironment {
                                                            visibleFrame: visible)
             window.setFrame(frame, display: false)
         }
+        controller.onClose = { [weak self] closed in
+            self?.windowControllers.removeAll { $0 === closed }
+        }
         windowControllers.append(controller)
         if show { controller.present() }
         return controller
@@ -73,10 +76,10 @@ public final class AppEnvironment {
         return candidates.first
     }
 
-    public func open(url: URL, behavior: OpenBehavior? = nil) {
+    public func open(url: URL, behavior: OpenBehavior? = nil, inheritFinderOrder: Bool = false) {
         if let empty = emptyViewerWindow() {
             empty.noteFileRequested()
-            empty.open(url: url)
+            empty.open(url: url, inheritFinderOrder: inheritFinderOrder)
             return
         }
         let resolved = behavior ?? openBehaviorOverride ?? settings.openBehavior
@@ -86,15 +89,15 @@ public final class AppEnvironment {
             // never flashes an empty window first.
             let controller = newViewerWindow(show: false)
             controller.noteFileRequested()
-            controller.open(url: url)
+            controller.open(url: url, inheritFinderOrder: inheritFinderOrder)
         case .reuseCurrent:
             if let controller = mostRecentViewer {
                 controller.noteFileRequested()
-                controller.open(url: url)
+                controller.open(url: url, inheritFinderOrder: inheritFinderOrder)
             } else {
                 let controller = newViewerWindow(show: false)
                 controller.noteFileRequested()
-                controller.open(url: url)
+                controller.open(url: url, inheritFinderOrder: inheritFinderOrder)
             }
         }
     }

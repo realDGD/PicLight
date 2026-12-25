@@ -21,6 +21,12 @@ public final class ViewerWindowController: NSWindowController {
         hasReceivedFileRequest = true
     }
 
+    var onClose: ((ViewerWindowController) -> Void)?
+
+    private final class DrawerButton: NSButton {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+
     private var drawerButton: NSButton?
     private var drawerAccessory: NSTitlebarAccessoryViewController?
     private var sizeAccessory: NSTitlebarAccessoryViewController?
@@ -126,7 +132,7 @@ public final class ViewerWindowController: NSWindowController {
         // The accessory *is* the button, with an explicit frame: a container view with
         // no intrinsic size is laid out zero-width by the titlebar, which clipped the
         // button away entirely and made it invisible.
-        let button = NSButton(frame: NSRect(x: 0, y: 0, width: Self.drawerButtonSize.width,
+        let button = DrawerButton(frame: NSRect(x: 0, y: 0, width: Self.drawerButtonSize.width,
                                             height: Self.drawerButtonSize.height))
         button.isBordered = false
         button.bezelStyle = .texturedRounded
@@ -180,12 +186,40 @@ public final class ViewerWindowController: NSWindowController {
     /// same thing as showing it: a bare launch, a Dock reopen and a file open all
     /// end here, so the "is there a window on screen?" question has one answer.
     public func present() {
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        guard let window else { return }
+        if !window.isVisible, window.level == .normal, NSApp.activationPolicy() == .regular,
+           AppSettings.shared.windowSizing == .rememberLastSize,
+           !NSRunningApplication.runningApplications(withBundleIdentifier: "com.barut.OmniWM").isEmpty {
+            waitForInitialPlacement()
+        }
+        window.makeKeyAndOrderFront(nil)
     }
 
-    public func open(url: URL) {
-        viewerViewController.open(url: url)
+    private var placement: (frame: NSRect, animation: NSWindow.AnimationBehavior)?
+
+    // OmniWM receives a window only after it has been ordered on screen. Reveal
+    // its first managed frame, with a deadline for floating or excluded windows.
+    func waitForInitialPlacement() {
+        guard let window, placement == nil else { return }
+        placement = (window.frame, window.animationBehavior)
+        window.animationBehavior = .none
+        window.alphaValue = 0
+        (window as? ViewerWindow)?.awaitingInitialPlacement = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.finishInitialPlacement(force: true)
+        }
+    }
+
+    private func finishInitialPlacement(force: Bool = false) {
+        guard let window, let placement, force || window.frame != placement.frame else { return }
+        self.placement = nil
+        (window as? ViewerWindow)?.awaitingInitialPlacement = false
+        window.alphaValue = 1
+        window.animationBehavior = placement.animation
+    }
+
+    public func open(url: URL, inheritFinderOrder: Bool = false) {
+        viewerViewController.open(url: url, inheritFinderOrder: inheritFinderOrder)
         present()
     }
 
@@ -211,10 +245,13 @@ public final class ViewerWindowController: NSWindowController {
 
 extension ViewerWindowController: NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
+        finishInitialPlacement(force: true)
         viewerViewController.cancelFolderRequest()
         rememberContentSize()
         // The viewer's repeating chrome tick belongs to the window it was started for.
         viewerViewController.stopChromeTimer()
+        onClose?(self)
+        onClose = nil
     }
 
     public func windowDidExitFullScreen(_ notification: Notification) {
@@ -228,6 +265,7 @@ extension ViewerWindowController: NSWindowDelegate {
     }
 
     public func windowDidResize(_ notification: Notification) {
+        finishInitialPlacement()
         rememberContentSize()
         // AppKit re-lays out the titlebar on a resize, which can bring the controls back.
         viewerViewController.windowTitlebarContextChanged()
@@ -235,10 +273,12 @@ extension ViewerWindowController: NSWindowDelegate {
 
     public func windowDidBecomeKey(_ notification: Notification) {
         viewerViewController.windowTitlebarContextChanged()
+        viewerViewController.refreshSelectedFileIfNeeded()
         viewerViewController.restoreImageInputFocus()
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        viewerViewController.endMinimapInteraction()
         viewerViewController.windowTitlebarContextChanged()
     }
 
@@ -249,6 +289,7 @@ extension ViewerWindowController: NSWindowDelegate {
     }
 
     public func windowDidMove(_ notification: Notification) {
+        finishInitialPlacement()
         viewerViewController.titlebarDragDidContinue()
     }
 

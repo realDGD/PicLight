@@ -100,8 +100,9 @@ public struct GestureRouter: Sendable {
             let sign: CGFloat = isMouseWheel ? -1 : 1
             return .pan(CGSize(width: deltaX * sign, height: deltaY * sign))
         case .navigate:
-            return routeSwipe(deltaX: deltaY != 0 ? deltaY : deltaX, viewWidth: 1,
-                              isZoomedIn: false, canPanInDirection: false)
+            let delta = deltaY != 0 ? deltaY : deltaX
+            guard delta != 0 else { return .none }
+            return switchIntent(deltaX: delta, viewWidth: 1)
         }
     }
 

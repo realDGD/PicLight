@@ -42,17 +42,25 @@ public final class DecodeCache: @unchecked Sendable {
     private let cache = NSCache<NSString, CacheEntry>()
     private let lock = NSLock()
     private var currentKey: DecodeCacheKey?
+    private var pressureObserver: NSObjectProtocol?
 
     public init(totalCostLimit: Int = 768 * 1024 * 1024) {
         cache.totalCostLimit = totalCostLimit
         cache.countLimit = 24
 
-        NotificationCenter.default.addObserver(
+        pressureObserver = NotificationCenter.default.addObserver(
             forName: .decodeCacheMemoryPressure, object: nil, queue: nil
         ) { [weak self] _ in
             // Memory pressure purges everything except the image on screen.
-            self?.purge(keeping: self?.currentKey)
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.purgeLocked(keeping: self.currentKey)
         }
+    }
+
+    deinit {
+        if let pressureObserver { NotificationCenter.default.removeObserver(pressureObserver) }
     }
 
     /// The bitmap-cache budget in bytes.
@@ -93,6 +101,10 @@ public final class DecodeCache: @unchecked Sendable {
     /// Memory pressure keeps only the entry for `key` (the image on screen).
     public func purge(keeping key: DecodeCacheKey?) {
         lock.lock(); defer { lock.unlock() }
+        purgeLocked(keeping: key)
+    }
+
+    private func purgeLocked(keeping key: DecodeCacheKey?) {
         guard let key else { cache.removeAllObjects(); return }
         let keep = Self.nsKey(key)
         let kept = cache.object(forKey: keep)

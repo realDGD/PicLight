@@ -126,7 +126,7 @@ final class ViewerRootView: NSView {
                 [weak self, weak window] event in
                 MainActor.assumeIsolated {
                     guard let self, let window, self.window === window,
-                          event.window === window, window.isKeyWindow else { return }
+                          event.window === window else { return }
                     let point = self.convert(event.locationInWindow, from: nil)
                     // Content movement already comes through the tracking area.
                     // A native opaque titlebar lives outside that rectangle.
@@ -162,7 +162,7 @@ final class ViewerRootView: NSView {
         windowBoundaryTrackingArea = nil
         guard let frameView else { return }
         let area = NSTrackingArea(rect: .zero,
-                                  options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         frameView.addTrackingArea(area)
         windowBoundaryTrackingArea = area
@@ -173,7 +173,7 @@ final class ViewerRootView: NSView {
         if let trackingArea { removeTrackingArea(trackingArea) }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self, userInfo: nil
         )
         addTrackingArea(area)
@@ -182,20 +182,20 @@ final class ViewerRootView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard let window, event.window === window, window.isKeyWindow else { return }
+        guard let window, event.window === window else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.contains(point) else { return }
         onPointerMoved?(point)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let window, event.window === window, window.isKeyWindow else { return }
+        guard let window, event.window === window else { return }
         // Dragging counts as pointer activity so chrome does not fade mid-gesture.
         onPointerMoved?(convert(event.locationInWindow, from: nil))
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard let window, event.window === window, window.isKeyWindow else { return }
+        guard let window, event.window === window else { return }
         onPointerMoved?(convert(event.locationInWindow, from: nil))
     }
 

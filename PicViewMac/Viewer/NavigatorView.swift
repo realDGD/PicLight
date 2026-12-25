@@ -9,6 +9,8 @@ import AppKit
 /// which blurred both the preview and the viewport frame and made the frame
 /// refract into several ghost outlines.
 public final class NavigatorView: NSView {
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     /// The largest box the navigator may occupy. Its actual size follows the image
     /// aspect inside this box, so a portrait image does not sit in a landscape frame
     /// surrounded by empty glass.
@@ -70,7 +72,10 @@ public final class NavigatorView: NSView {
 
     private var sizeConstraints: [NSLayoutConstraint] = []
     private var previewImage: CGImage?
-    private var isDraggingViewport = false
+    /// Offset from the grabbed point to the viewport center, in image coordinates.
+    private var dragOffset: CGPoint?
+    var isDraggingViewport: Bool { dragOffset != nil }
+    var onInteractionChanged: ((Bool) -> Void)?
 
     /// Counts how often a new preview bitmap is installed, so tests can prove that
     /// panning and zooming only move the viewport rectangle.
@@ -140,6 +145,7 @@ public final class NavigatorView: NSView {
     /// Installs a new preview bitmap. Called once per displayed image, not on
     /// every pan or zoom.
     public func setPreviewImage(_ image: CGImage?) {
+        if image == nil { cancelDrag() }
         previewImage = image
         previewGenerationCount += 1
         previewImageView.image = image.map {
@@ -240,25 +246,41 @@ public final class NavigatorView: NSView {
         return CGPoint(x: min(max(x, 0), 1), y: min(max(y, 0), 1))
     }
 
+    public override var mouseDownCanMoveWindow: Bool { false }
+
     public override func mouseDown(with event: NSEvent) {
-        guard let point = normalizedPoint(for: event) else { return }
-        let viewport = Self.viewportRect(in: currentImageRect, normalized: visibleNormalizedRect)
-        isDraggingViewport = viewport.contains(convert(event.locationInWindow, from: nil))
-        onCenterRequested?(point)
+        guard !isHiddenOrHasHiddenAncestor, let point = normalizedPoint(for: event) else { return }
+        onInteractionChanged?(true)
+        let outline = Self.viewportRect(in: currentImageRect, normalized: visibleNormalizedRect)
+        if !outline.contains(convert(event.locationInWindow, from: nil)) {
+            onCenterRequested?(point)
+        }
+        // The canvas publishes its clamped rectangle synchronously. Use that actual
+        // grab point even after a jump so a short drag away from an edge moves immediately.
+        dragOffset = CGPoint(x: visibleNormalizedRect.midX - point.x,
+                             y: visibleNormalizedRect.midY - point.y)
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        guard isDraggingViewport, let point = normalizedPoint(for: event) else { return }
-        onCenterRequested?(point)
+        guard let offset = dragOffset, let point = normalizedPoint(for: event) else { return }
+        onCenterRequested?(CGPoint(x: point.x + offset.x, y: point.y + offset.y))
     }
 
     public override func mouseUp(with event: NSEvent) {
-        isDraggingViewport = false
+        guard isDraggingViewport else { return }
+        dragOffset = nil
+        onInteractionChanged?(bounds.contains(convert(event.locationInWindow, from: nil)))
     }
 
-    /// The navigator is a control, so it takes clicks but never hover: pointer
-    /// tracking belongs to the viewer root view.
+    func cancelDrag() {
+        dragOffset = nil
+    }
+
+    /// The material and preview are decoration. Keep the entire mouse sequence on
+    /// this view; scroll and magnify events continue up to the viewer root.
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        isHidden ? nil : super.hitTest(point)
+        guard hasPreviewImage, !isHiddenOrHasHiddenAncestor, alphaValue > 0.01,
+              super.hitTest(point) != nil else { return nil }
+        return self
     }
 }

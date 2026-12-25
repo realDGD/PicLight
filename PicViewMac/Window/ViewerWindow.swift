@@ -90,6 +90,12 @@ public final class ViewerWindow: NSWindow {
 
     /// The mode, auto-hide state, and browser override all feed one native titlebar
     /// presentation. Auto-hide overlays the native bar without changing the image layout.
+    var showsFilename = true {
+        didSet {
+            if oldValue != showsFilename { applyTitlebarState(titlebarState) }
+        }
+    }
+
     public func applyTitlebarMode(_ mode: TitlebarMode) {
         guard mode != appliedTitlebarMode else { return }
         appliedTitlebarMode = mode
@@ -121,7 +127,7 @@ public final class ViewerWindow: NSWindow {
         let nativeBarVisible = !isTopBarMergedWithContent && effectiveState == .full
         titlebarSeparatorStyle = nativeBarVisible ? .automatic : .none
         titlebarAppearsTransparent = !nativeBarVisible
-        titleVisibility = nativeBarVisible ? .visible : .hidden
+        titleVisibility = nativeBarVisible && showsFilename ? .visible : .hidden
         refreshTrafficLights()
         if nativeBarVisible, stateChanged { relayoutTitleWithAccessoriesInPlace() }
         updateTitlebarBackdrop()
@@ -167,6 +173,12 @@ public final class ViewerWindow: NSWindow {
     /// Image metadata must leave the merged browser row to its navigation controls.
     public var imageOnlyAccessories: [NSTitlebarAccessoryViewController] = []
 
+    // OmniWM classifies a window with missing or transparent standard buttons
+    // as floating. Expose them for discovery while the entire window is transparent.
+    var awaitingInitialPlacement = false {
+        didSet { refreshTrafficLights() }
+    }
+
     /// Shows or hides the real traffic-light controls, and does nothing else to them.
     ///
     /// Never called in native full screen: there the system owns the top strip and manages the
@@ -174,7 +186,7 @@ public final class ViewerWindow: NSWindow {
     /// `windowDidEnterFullScreen` restores them).
     public func refreshTrafficLights() {
         guard !styleMask.contains(.fullScreen) else { return }
-        let visible = titlebarMode == .alwaysVisible || titlebarState != .hidden
+        let visible = awaitingInitialPlacement || titlebarMode == .alwaysVisible || titlebarState != .hidden
         for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             guard let button = standardWindowButton(type) else { continue }
             button.isHidden = !visible

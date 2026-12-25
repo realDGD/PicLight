@@ -157,6 +157,32 @@ final class ImageIODecoderTests: XCTestCase {
                        CGSize(width: 30, height: 40))
     }
 
+    func testNonFirstTIFFPageUsesItsOwnOrientationAndDecodeBudget() async throws {
+        let directory = try Fixtures.makeScratchDirectory("tiff-pages")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("pages.tiff")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.tiff" as CFString, 2, nil))
+        CGImageDestinationAddImage(destination, FakeDecoder.pixel, nil)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 8300, height: 100,
+                                             bitsPerComponent: 8, bytesPerRow: 0,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let properties = [kCGImagePropertyOrientation: CGImagePropertyOrientation.right.rawValue]
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), properties as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let target = DecodeTarget(maxPixelSize: 1024, pageIndex: 1)
+        let page = try await decoder.decodeFirstDisplayableFrame(url, target: target)
+        XCTAssertEqual(page.descriptor.pageCount, 2)
+        XCTAssertEqual(page.descriptor.displayPixelSize, CGSize(width: 100, height: 8300))
+        XCTAssertEqual(page.level, .bucket(1024))
+        XCTAssertGreaterThan(page.image.height, page.image.width)
+        XCTAssertLessThanOrEqual(page.image.height, 1024)
+        let frame = try await decoder.decodeFrame(url, index: 1, target: target)
+        XCTAssertEqual(frame.image.height, page.image.height)
+        XCTAssertEqual(frame.image.width, page.image.width)
+    }
+
     func testPageIndexBeyondRangeThrowsInsteadOfCrashing() async throws {
         do {
             _ = try await decoder.decodeFrame(Fixtures.url("multipage.tiff"), index: 99)
@@ -381,7 +407,7 @@ final class MultiPageDocumentTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         viewer.perform(.nextPage)
-        // The index advances immediately; the pixels arrive when the page decodes.
+        // The page index and pixels commit together once the page has decoded.
         let advance = Date().addingTimeInterval(5)
         while viewer.viewerState.currentImage?.width != 30, Date() < advance {
             try? await Task.sleep(nanoseconds: 50_000_000)

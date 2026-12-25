@@ -200,6 +200,34 @@ final class DecodeCoordinatorTests: XCTestCase {
         XCTAssertTrue(collector.publishedNames.contains("good.png"))
     }
 
+    func testCancellingDuringHeaderProbeDoesNotStartDecode() async throws {
+        let probe = HeldDimensionProbe()
+        let decoder = FakeDecoder()
+        let coordinator = DecodeCoordinator(decoder: decoder, probe: probe)
+        let item = url("held.png")
+        let request = Task { await (await coordinator.show(item: item) { _ in }).value }
+        try await probe.waitForProbe()
+        await coordinator.cancelAll()
+        await probe.resume()
+        await request.value
+        XCTAssertTrue(decoder.startedOrder.isEmpty)
+    }
+
+    func testStaleNeighborProbeCannotStartPreloadingAfterSwitch() async throws {
+        let probe = HeldDimensionProbe()
+        let decoder = FakeDecoder()
+        let coordinator = DecodeCoordinator(decoder: decoder, probe: probe)
+        let item = url("a.png"), neighbor = url("held.png")
+        let request = Task { await (await coordinator.show(item: item, next: neighbor) { _ in }).value }
+        try await probe.waitForProbe()
+        await (await coordinator.show(item: url("z.png")) { _ in }).value
+        await probe.resume()
+        await request.value
+        let count = await coordinator.activeTaskCount
+        XCTAssertEqual(count, 0)
+        XCTAssertFalse(decoder.startedOrder.contains("held.png"))
+    }
+
     func testCancelAllStopsPreloading() async throws {
         let decoder = FakeDecoder()
         let coordinator = DecodeCoordinator(decoder: decoder)
@@ -236,5 +264,25 @@ final class EventCollector: @unchecked Sendable {
     var failures: [String] {
         lock.lock(); defer { lock.unlock() }
         return failureMessages
+    }
+}
+
+private actor HeldDimensionProbe: DimensionProbing {
+    private var paused: CheckedContinuation<Int?, Never>?
+
+    func longEdge(of url: URL) async -> Int? {
+        guard url.lastPathComponent == "held.png" else { return 32 }
+        return await withCheckedContinuation { paused = $0 }
+    }
+
+    func waitForProbe() async throws {
+        let deadline = Date().addingTimeInterval(3)
+        while paused == nil && Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNotNil(paused)
+    }
+
+    func resume() {
+        paused?.resume(returning: 32)
+        paused = nil
     }
 }
