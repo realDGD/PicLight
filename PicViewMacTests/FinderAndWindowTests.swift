@@ -38,6 +38,29 @@ final class FinderAndWindowTests: XCTestCase {
         XCTAssertNil(FinderOrder.parse(data.dropLast(), folder: "相册"))
     }
 
+    func testMissingFolderRecordUsesFinderDefaultsBeforeAppOrder() throws {
+        let finder: [String: Any] = [
+            "FXPreferredViewStyle": "clmv",
+            "StandardViewOptions": ["ColumnViewOptions": ["ArrangeBy": "dnam"]]
+        ]
+        let store = header + (try record("Other", "lsvC", ["sortColumn": "size"]))
+        let byName = FinderOrder(key: .filename, direction: .ascending)
+        XCTAssertEqual(FinderOrder.resolve(store, folder: "Photos", finder: finder), byName)
+        XCTAssertEqual(FinderOrder.resolve(nil, folder: "Photos", finder: finder), byName)
+        XCTAssertNil(FinderOrder.resolve(nil, folder: "Photos", finder: [:]))
+        let local = store + (try record("Photos", "lsvC", ["sortColumn": "dateModified"]))
+        XCTAssertEqual(FinderOrder.resolve(local, folder: "Photos", finder: finder),
+                       FinderOrder(key: .modificationDate, direction: .descending))
+        let list: [String: Any] = [
+            "FXPreferredViewStyle": "Nlsv",
+            "StandardViewSettings": ["ExtendedListViewSettingsV2": [
+                "sortColumn": "name", "columns": [["identifier": "name", "ascending": false]]
+            ]]
+        ]
+        XCTAssertEqual(FinderOrder.resolve(nil, folder: "Photos", finder: list),
+                       FinderOrder(key: .filename, direction: .descending))
+    }
+
     func testFinderNavigationAndLocalSortDoNotAlterOtherWindows() async throws {
         let root = try Fixtures.makeScratchDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
